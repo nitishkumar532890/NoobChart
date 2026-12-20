@@ -22,19 +22,24 @@ for sz in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
 
-# 2. Bundle local Mac Accelerator engine script & MQL5 MT5 bridge binaries
+# 2. Bundle local Mac Accelerator engine script and chart providers
 cp -R "$ROOT/desktop/login-assets" "$APP_DIR/Contents/Resources/"
 cp "$ROOT/desktop/fxcm-feed.mjs" "$APP_DIR/Contents/Resources/"
 cp "$ROOT/desktop/mac-engine.mjs" "$APP_DIR/Contents/Resources/mac-engine.mjs"
 cp "$ROOT"/desktop/macos/*.js "$APP_DIR/Contents/Resources/"
-mkdir -p "$APP_DIR/Contents/Resources/mql5"
-cp "$ROOT/desktop/mql5/"* "$APP_DIR/Contents/Resources/mql5/"
+
+# Keep the same exchange calendars as the cTrader provider.
+{
+  echo '(() => {'
+  sed 's/^export function /function /' "$ROOT/chart/market-sessions.js"
+  echo 'window.__ncW2Calendar={resolveSymbolSession,getMarketCalendarWindows,computeCurrentMarketStatus};})();'
+} > "$APP_DIR/Contents/Resources/market-sessions.js"
 
 # 3. Compile native Intel x86_64 macOS Swift binary
 cp "$ROOT/desktop/macos/NoobChartApp.swift" "$STAGE/main.swift"
 swiftc -O -target x86_64-apple-macosx13.0 \
   -framework Cocoa -framework WebKit \
-  "$STAGE/main.swift" "$ROOT/desktop/macos/Trading.swift" \
+  "$STAGE/main.swift" \
   -o "$APP_DIR/Contents/MacOS/NoobChart"
 
 # 4. Write Info.plist

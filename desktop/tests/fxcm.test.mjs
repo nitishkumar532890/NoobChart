@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
-import {createFeed} from '../fxcm-feed.mjs';
+import {createFeed,loadHistory} from '../fxcm-feed.mjs';
 
 test('no launch without explicit FXCM opt-in',async()=>{
  const feed=createFeed(false);
@@ -35,4 +35,22 @@ test('FXCM instrument registration, last price, live bars, unsubscribe and order
  assert.equal(bars.length,2);assert.equal(bars.at(-1).close,5);assert.equal(bars.at(-1).time,minute);
  stop();stream=[quote(now,6)];await poll();assert.equal(bars.length,2);
  assert.ok(steps.every(op=>['symbols','bars','ticks'].includes(op)));
+});
+
+test('short FXCM session responses page backward without duplicates or runaway retries',async()=>{
+  const cursors=[];
+  const data=await loadHistory(async p=>{
+    cursors.push(p.to);
+    return {bars:(p.to?[5,10,15]:[15]).map(time=>({time}))};
+  },{op:'bars',to:0});
+  assert.deepEqual(cursors,[0,14,4]);
+  assert.deepEqual(data.bars.map(b=>b.time),[5,10,15]);
+});
+
+test('FXCM crypto CFD follows the broker weekend instead of the spot crypto calendar',async()=>{
+  const hours=await import('../../chart/market-sessions.js');
+  const sat=Date.UTC(2026,11,19,18);
+  const mon=Date.UTC(2026,11,21,18);
+  assert.equal(hours.computeCurrentMarketStatus('BTCUSD','fx_1700',sat),'closed');
+  assert.equal(hours.computeCurrentMarketStatus('BTCUSD','fx_1700',mon),'open');
 });

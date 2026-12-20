@@ -29,7 +29,7 @@ final class LocalEngineSupervisor {
         env["NC_MAC_ENGINE_PORT"] = "\(port)"
         env["NC_W2_KEY"] = key
         env["NC_FXCM_DEMO"] = "1"
-        env["NC_VERSION"] = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.23"
+        env["NC_VERSION"] = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.24"
         proc.environment = env
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
@@ -50,36 +50,12 @@ final class LocalEngineSupervisor {
 final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     let webView: WKWebView
     private var downloadDestURL: URL?
-    private var tradeDock: NSView?
-    private var tradeContext = TradeContext()
-    private var isChartWindow = false
-    private static let dockPreference = "Worker2ShowTradeDock"
-
-    func showTrade(_ visible: Bool, remember: Bool = true) {
-        guard isChartWindow, let host=window?.contentView else {return}
-        if remember {UserDefaults.standard.set(visible, forKey:Self.dockPreference)}
-        if visible && tradeDock == nil {
-            let width: CGFloat = 326
-            let dock=makeTradeView(context:tradeContext)
-            dock.frame=NSRect(x:host.bounds.width-width,y:0,width:width,height:host.bounds.height)
-            dock.autoresizingMask=[.height,.minXMargin]
-            host.addSubview(dock)
-            webView.frame=NSRect(x:0,y:0,width:host.bounds.width-width,height:host.bounds.height)
-            tradeDock=dock
-        } else if !visible, let dock=tradeDock {
-            dock.removeFromSuperview()
-            tradeDock=nil
-            webView.frame=host.bounds
-        }
-        webView.evaluateJavaScript("window.__ncW2TradeState?.(\(visible ? "true":"false"))",completionHandler:nil)
-    }
-    func toggleTrade(){ showTrade(tradeDock == nil) }
 
     private static let bridgeScript: String = """
     (function() {
       if (!["https://www.noobchart.com", "https://noobchart.com"].includes(location.origin)) return;
       if (window.__NC_DESKTOP__) return;
-      const version = "v.1.1.1.23";
+      const version = "v.1.1.1.24";
       window.__NC_DESKTOP__ = { platform: "macos", arch: "x86_64", version: version, nativeTabs: true };
       const pending = new Map();
       let seq = 1;
@@ -131,7 +107,7 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
     })();
     """
 
-    private static let runtimeScripts = ["mt5-provider", "fxcm-provider", "chart-runtime"].compactMap { name -> WKUserScript? in
+    private static let runtimeScripts = ["market-sessions", "fxcm-provider", "chart-runtime"].compactMap { name -> WKUserScript? in
         guard let url = Bundle.main.url(forResource: name, withExtension: "js"),
               let js = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -157,7 +133,7 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
         wv.allowsMagnification = false
         wv.wantsLayer = true
         wv.layer?.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-        wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) NoobChartDesktop/1.1.1.23 Safari/605.1.15"
+        wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) NoobChartDesktop/1.1.1.24 Safari/605.1.15"
         self.webView = wv
 
         let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
@@ -190,10 +166,6 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
             host.addSubview(wv)
         }
         super.init(window: win)
-        isChartWindow = !isPopup
-        tradeContext.close = { [weak self] in self?.showTrade(false) }
-        tradeContext.visible = { [weak win] in win?.occlusionState.contains(.visible) == true && win?.isMainWindow == true }
-        tradeContext.syncChart = { [weak self] in self?.webView.evaluateJavaScript("void window.__ncW2SyncNow?.(false)",completionHandler:nil) }
 
         wv.navigationDelegate = self
         wv.uiDelegate = self
@@ -227,18 +199,7 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
         let payload = (body["payload"] as? [String: Any]) ?? [:]
         let port = LocalEngineSupervisor.shared.port
 
-        if ["chartInstrument","toggleTrade","tradePanel"].contains(action) {
-            let instrument=payload["symbol"] as? String ?? ""
-            if tradeContext.instrument != instrument { tradeContext.instrument=instrument }
-            if action == "toggleTrade" { toggleTrade() }
-            else if action == "tradePanel" { showTrade(true) }
-            else if tradeDock == nil {
-                showTrade(UserDefaults.standard.object(forKey:Self.dockPreference) as? Bool ?? true, remember:false)
-            } else {showTrade(true,remember:false)}
-            resolveJs(reqId,json:"true")
-            return
-        }
-        if action == "browserLogin" { browserLogin(); return }
+        if action == "browserLogin" { browserLogin(); resolveJs(reqId,json:"{}"); return }
         if action == "cancelLogin" { stopLogin(); return }
         if action == "getBars", let key = payload["key"] as? String {
             let limit = (payload["limit"] as? Int) ?? 0
@@ -285,74 +246,7 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
             URLSession.shared.dataTask(with:request){[weak self] data,_,_ in
                 self?.resolveJs(reqId,json:data.flatMap{String(data:$0,encoding:.utf8)} ?? "null")
             }.resume()
-        } else if action == "mt5Status" {
-            proxyEngineGet("http://127.0.0.1:\(port)/mt5/status", timeout: 5, reqId: reqId)
-        } else if action == "mt5Connect" {
-            proxyEnginePost("http://127.0.0.1:\(port)/mt5/connect", body: [:], timeout: 35, reqId: reqId)
-        } else if action == "mt5Symbols" {
-            let refresh = (payload["refresh"] as? Bool) == true ? "1" : "0"
-            proxyEngineGet("http://127.0.0.1:\(port)/mt5/symbols?refresh=\(refresh)", timeout: 9, reqId: reqId)
-        } else if action == "mt5Quotes" {
-            let syms = (payload["symbols"] as? [String])?.joined(separator: ",") ?? ""
-            var comps = URLComponents(string: "http://127.0.0.1:\(port)/mt5/quotes")!
-            if !syms.isEmpty { comps.queryItems = [URLQueryItem(name: "symbols", value: syms)] }
-            proxyEngineGet(comps.url?.absoluteString ?? "http://127.0.0.1:\(port)/mt5/quotes", timeout: 5, reqId: reqId)
-        } else if action == "mt5Watch" {
-            let syms = (payload["symbols"] as? [String]) ?? []
-            proxyEnginePost("http://127.0.0.1:\(port)/mt5/watch", body: ["symbols": syms], timeout: 5, reqId: reqId)
-        } else if action == "mt5Bars", let sym = payload["symbol"] as? String {
-            let tf = (payload["tf"] as? String) ?? "15"
-            let limit = min(10001, max(1, (payload["limit"] as? Int) ?? 350))
-            var comps = URLComponents(string: "http://127.0.0.1:\(port)/mt5/bars")!
-            var qItems = [
-                URLQueryItem(name: "symbol", value: sym),
-                URLQueryItem(name: "tf", value: tf),
-                URLQueryItem(name: "limit", value: "\(limit)")
-            ]
-            if let fromNum = payload["from"] as? Double, fromNum.isFinite, abs(fromNum) < 1e16 {
-                qItems.append(URLQueryItem(name: "from", value: "\(Int64(fromNum))"))
-            }
-            if let toNum = payload["to"] as? Double, toNum.isFinite, abs(toNum) < 1e16 {
-                qItems.append(URLQueryItem(name: "to", value: "\(Int64(toNum))"))
-            }
-            comps.queryItems = qItems
-            if let urlStr = comps.url?.absoluteString {
-                proxyEngineGet(urlStr, timeout: 25, reqId: reqId)
-            } else {
-                resolveJs(reqId, json: "null")
-            }
         }
-    }
-
-    private func proxyEngineGet(_ urlString: String, timeout: TimeInterval, reqId: Int) {
-        guard let url = URL(string: urlString) else { resolveJs(reqId, json: "null"); return }
-        let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-            if let data = data, let text = String(data: data, encoding: .utf8) {
-                self?.resolveJs(reqId, json: text)
-            } else {
-                self?.resolveJs(reqId, json: "null")
-            }
-        }.resume()
-    }
-
-    private func proxyEnginePost(_ urlString: String, body: [String: Any], timeout: TimeInterval, reqId: Int) {
-        guard let url = URL(string: urlString),
-              let data = try? JSONSerialization.data(withJSONObject: body) else {
-            resolveJs(reqId, json: "null")
-            return
-        }
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = data
-        URLSession.shared.dataTask(with: req) { [weak self] respData, _, _ in
-            if let respData = respData, let text = String(data: respData, encoding: .utf8) {
-                self?.resolveJs(reqId, json: text)
-            } else {
-                self?.resolveJs(reqId, json: "null")
-            }
-        }.resume()
     }
 
     private func resolveJs(_ reqId: Int, json: String) {
@@ -407,11 +301,24 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
                     try Task.checkCancellation()
                     guard let tokens = try JSONSerialization.jsonObject(with:data) as? [String:String], tokens["nonce"] == nonce,
                           let target = self.webView.url, target.scheme=="https", ["www.noobchart.com","noobchart.com"].contains(target.host ?? "") else {throw URLError(.badURL)}
-                    let result = try await self.webView.callAsyncJavaScript("""
+                    // The hosted workspace may reload as soon as Supabase saves its session.
+                    // Only treat that navigation as success if this exact session was persisted.
+                    let result = try? await self.webView.callAsyncJavaScript("""
                       if(!['https://www.noobchart.com','https://noobchart.com'].includes(location.origin)) return false;
+                      for(let i=0;i<50&&!window.__ncDesktopCompleteLogin;i++)await new Promise(done=>setTimeout(done,100));
                       return await window.__ncDesktopCompleteLogin?.(tokens);
                       """,arguments:["tokens":tokens],in:nil,contentWorld:.page)
-                    guard result as? Bool == true else {throw URLError(.userAuthenticationRequired)}
+                    if result as? Bool != true {
+                        try await Task.sleep(nanoseconds: 650_000_000)
+                        try Task.checkCancellation()
+                        guard let current=self.webView.url, current.scheme=="https", current.host==target.host else { throw URLError(.badURL) }
+                        let saved=try await self.webView.callAsyncJavaScript("""
+                          if(!['https://www.noobchart.com','https://noobchart.com'].includes(location.origin))return false;
+                          const session=JSON.parse(localStorage.getItem('noobchart_sb_auth_v1')||'null');
+                          return !!session?.user?.id && session.access_token===tokens.access_token;
+                          """,arguments:["tokens":tokens],in:nil,contentWorld:.page)
+                        guard saved as? Bool == true else {throw URLError(.userAuthenticationRequired)}
+                    }
                     self.loginNonce = ""
                     NSApp.activate(ignoringOtherApps:true)
                     win.makeKeyAndOrderFront(nil)
@@ -500,91 +407,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static weak var shared: AppDelegate?
     private var controllers: [ChartWindowController] = []
     private let defaultURL = URL(string: "https://www.noobchart.com/chart")!
-    private var mt5TickTimer: Timer?
-    private var mt5TickInFlight = false
-    private var mt5LastTickSeq = 0
-    private var nextStatusPoll: TimeInterval = 0
-    private var mt5LastConnectedState: Bool? = nil
-    private var mt5LastSymbolCount: Int = -1
-    private var lastQuoteFresh = false
-
-    private func startMt5TickRelay() {
-        mt5TickTimer?.invalidate()
-        let interval: TimeInterval = mt5LastConnectedState == false ? 1.5 : (NSApp.isActive ? 0.035 : 0.4)
-        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
-            self?.pollMt5TicksOnce()
-            if self?.mt5TickInFlight == false { self?.startMt5TickRelay() }
-        }
-        timer.tolerance = interval * 0.1
-        RunLoop.main.add(timer, forMode: .common)
-        mt5TickTimer = timer
-    }
-
-    func applicationDidBecomeActive(_ notification: Notification) {
-        nextStatusPoll = 0
-        pollMt5TicksOnce()
-        startMt5TickRelay()
-    }
-
-    private func pollMt5TicksOnce() {
-        guard !mt5TickInFlight, !controllers.isEmpty else { return }
-        mt5TickInFlight = true
-        let now = ProcessInfo.processInfo.systemUptime
-        let wantStatus = (now >= nextStatusPoll || mt5LastConnectedState != true) ? 1 : 0
-        if wantStatus == 1 { nextStatusPoll = now + 2.5 }
-        let port = LocalEngineSupervisor.shared.port
-        guard let url = URL(string: "http://127.0.0.1:\(port)/mt5/poll-ticks?since=\(mt5LastTickSeq)&wait=1&status=\(wantStatus)") else {
-            mt5TickInFlight = false
-            return
-        }
-        let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.0)
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-            // Decode on the session queue. Only hand finished scripts to WebKit on main.
-            let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            let seq = obj?["seq"] as? Int
-            var tickScript: String?
-            if let ticks = obj?["ticks"] as? [[String: Any]], !ticks.isEmpty,
-               let buf = try? JSONSerialization.data(withJSONObject: ticks),
-               let json = String(data: buf, encoding: .utf8) {
-                tickScript = "window.__ncMt5PushTicks?.(\(json));"
-            }
-            let status = obj?["status"] as? [String: Any]
-            let script = tickScript
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.mt5TickInFlight = false
-                self.startMt5TickRelay()
-                if let seq { self.mt5LastTickSeq = seq }
-                var js = script ?? ""
-                if let status {
-                    let connected = status["connected"] as? Bool ?? false
-                    let count = status["symbolCount"] as? Int ?? 0
-                    let identity = "\(status["server"] ?? "")|\(status["login"] ?? "")|\(status["serverOffsetSec"] ?? "")"
-                    let fresh = (status["lastTickAt"] as? Double).map { abs(Date().timeIntervalSince1970 - $0/1000)<15 } ?? false
-                    if self.lastQuoteFresh != fresh || self.mt5LastConnectedState != connected || self.mt5LastSymbolCount != count || self.lastIdentity != identity {
-                        self.lastQuoteFresh = fresh
-                        self.mt5LastConnectedState = connected
-                        self.mt5LastSymbolCount = count
-                        self.lastIdentity = identity
-                        if let buf = try? JSONSerialization.data(withJSONObject: status),
-                           let json = String(data: buf, encoding: .utf8) {
-                            js = "window.__ncMt5UpdateStatus?.(\(json));" + js
-                        }
-                    }
-                }
-                guard !js.isEmpty else { return }
-                for wc in self.controllers {
-                    guard let url = wc.webView.url, url.scheme == "https",
-                          ["www.noobchart.com", "noobchart.com"].contains(url.host ?? ""),
-                          url.path.hasPrefix("/chart") else { continue }
-                    wc.webView.evaluateJavaScript(js, completionHandler: nil)
-                }
-            }
-        }.resume()
-    }
-
-    private var lastIdentity = ""
-
     private func purgeWebHttpCaches(completion: (() -> Void)? = nil) {
         URLCache.shared.removeAllCachedResponses()
         // Clear HTTP/JS/Fetch/Disk caches while preserving Cookies, LocalStorage, and IndexedDB login/workspace state.
@@ -607,15 +429,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .appendingPathComponent("com.noobchart.desktop.worker2/urlcache").path
         URLCache.shared = URLCache(memoryCapacity: 16 * 1024 * 1024, diskCapacity: 64 * 1024 * 1024, diskPath: cachePath)
         LocalEngineSupervisor.shared.start()
-        startMt5TickRelay()
         buildMainMenu()
         openChartTab(inNewWindow: true)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        mt5TickTimer?.invalidate()
-        mt5TickTimer = nil
         LocalEngineSupervisor.shared.stop()
     }
 
@@ -651,6 +470,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         openChartTab(inNewWindow: true, customURL: url)
     }
 
+    @objc func browseFXCM(_ sender: Any?) {
+        currentWebView()?.evaluateJavaScript("window.dispatchEvent(new CustomEvent('noobchart:open-symbol-search',{detail:{mode:'chart',initialQuery:'FXCM:'}}))",completionHandler:nil)
+    }
+
     @objc func reloadPage(_ sender: Any?) {
         purgeWebHttpCaches { [weak self] in
             self?.currentWebView()?.reloadFromOrigin()
@@ -661,24 +484,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         currentWebView()?.reloadFromOrigin()
     }
 
-    @MainActor @objc func tradePanel(_ sender: Any?) {
-        (NSApp.keyWindow?.windowController as? ChartWindowController)?.toggleTrade()
-    }
-
-    @objc func connectMt5Menu(_ sender: Any?) {
-        currentWebView()?.evaluateJavaScript("window.__ncMt5ConnectAndOpenSearch && window.__ncMt5ConnectAndOpenSearch();", completionHandler: nil)
-    }
-
-    @objc func browseMt5PairsMenu(_ sender: Any?) {
-        currentWebView()?.evaluateJavaScript("window.__ncMt5OpenSearch && window.__ncMt5OpenSearch('MT5:');", completionHandler: nil)
-    }
-
-    @objc func refreshMt5SymbolsMenu(_ sender: Any?) {
-        currentWebView()?.evaluateJavaScript("window.__ncMt5RefreshSymbols && window.__ncMt5RefreshSymbols();", completionHandler: nil)
-    }
-
     @objc func showAbout(_ sender: Any?) {
-        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.23"
+        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.24"
         let alert = NSAlert()
         alert.messageText = "NoobChart Worker 2 (Intel x86_64)"
         alert.informativeText = "Version \(ver)\nHybrid Native macOS WebKit/Metal + Local Mac SSD Bar Cache Engine."
@@ -740,6 +547,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mainMenu.addItem(viewItem)
         let viewMenu = NSMenu(title: "View")
         viewItem.submenu = viewMenu
+        viewMenu.addItem(withTitle: "Browse FXCM Symbols…", action: #selector(browseFXCM(_:)), keyEquivalent: "")
         viewMenu.addItem(withTitle: "Reload Chart", action: #selector(reloadPage(_:)), keyEquivalent: "r")
         viewMenu.addItem(withTitle: "Hard Reload Chart", action: #selector(hardReloadPage(_:)), keyEquivalent: "R")
         viewMenu.addItem(NSMenuItem.separator())
@@ -755,14 +563,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         winMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         winMenu.addItem(withTitle: "Merge All Windows", action: #selector(NSWindow.mergeAllWindows(_:)), keyEquivalent: "")
 
-        let mt5Item = NSMenuItem()
-        mainMenu.addItem(mt5Item)
-        let mt5Menu = NSMenu(title: "MetaTrader 5")
-        mt5Item.submenu = mt5Menu
-        mt5Menu.addItem(withTitle: "Show / Hide Trade", action: #selector(tradePanel(_:)), keyEquivalent: "t").keyEquivalentModifierMask = [.command,.shift]
-        mt5Menu.addItem(withTitle: "Connect MetaTrader 5…", action: #selector(connectMt5Menu(_:)), keyEquivalent: "")
-        mt5Menu.addItem(withTitle: "Browse All MT5 Pairs…", action: #selector(browseMt5PairsMenu(_:)), keyEquivalent: "")
-        mt5Menu.addItem(withTitle: "Refresh MT5 Symbols", action: #selector(refreshMt5SymbolsMenu(_:)), keyEquivalent: "")
     }
 }
 

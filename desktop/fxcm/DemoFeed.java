@@ -69,6 +69,10 @@ public final class DemoFeed {
      req.setSubscriptionRequestType(SubscriptionRequestTypeFactory.SUBSCRIBE);
      streams.put(gateway.sendMessage(req),name);
      out.println("requested "+name);
+   }else if(p[0].equals("unwatch")&&watching.remove(name)){
+     req.setSubscriptionRequestType(SubscriptionRequestTypeFactory.UNSUBSCRIBE);
+     gateway.sendMessage(req);
+     streams.values().removeIf(name::equals);
    }else if(p[0].equals("bars") && p.length==5 && intervals.containsKey(p[2]) && p[4].matches("[0-9]+")){
      req.setSubscriptionRequestType(SubscriptionRequestTypeFactory.SNAPSHOT);
      req.setResponseFormat(IFixDefs.MSGTYPE_FXCMRESPONSE);
