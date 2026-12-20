@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Manage Account — NoobChart</title>
+  <link rel="icon" href="/brand/favicon.png?v=4" type="image/png" sizes="64x64">
+  <link rel="icon" href="/brand/favicon.svg?v=4" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700;800&family=Noto+Sans+JP:wght@400;500;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/design-tokens.css?v=1796105458891">
+  <link rel="stylesheet" href="/brand-motion.css">
+  <link rel="stylesheet" href="/home.css?v=1796105458891">
+  <link rel="stylesheet" href="/shadcn.css">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('noobchart_theme_v1');
+        if (saved === 'light' || saved === 'dark') document.documentElement.setAttribute('data-theme', saved);
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/auth-layout.css?v=2">
+</head>
+<body class="nc-auth-screen">
+  <header class="nc-nav is-scrolled">
+    <div class="nc-container nc-nav-inner">
+      <a href="/" class="nc-brand">
+        <span class="nc-samurai-seal nc-samurai-seal--sm">
+          <svg viewBox="0 0 32 32" width="28" height="28" fill="none" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="7.5" fill="rgba(248,250,252,0.92)" stroke="#0B1220" stroke-width="2.2"/><path d="M8.5 5.2v3.1M8.5 23.7v3.1M23.5 5.2v3.1M23.5 23.7v3.1" stroke="#0B1220" stroke-width="2" stroke-linecap="round"/><rect x="6.5" y="8" width="4" height="16" rx="1.2" fill="#0B1220" stroke="#FFFFFF" stroke-width="1.45" style="paint-order:stroke fill"/><rect x="21.5" y="8" width="4" height="16" rx="1.2" fill="#0B1220" stroke="#FFFFFF" stroke-width="1.45" style="paint-order:stroke fill"/><path d="M9.6 8h4.1l8.7 16h-4.1L9.6 8Z" fill="#FF2E43" stroke="#FFFFFF" stroke-width="1.6" stroke-linejoin="round" style="paint-order:stroke fill"/></svg>
+        </span>
+        <span class="nc-brand-word">NoobChart</span>
+      </a>
+      <div class="nc-nav-actions">
+        <button type="button" class="nc-theme-btn" data-theme-toggle aria-label="Toggle color theme">
+          <svg class="nc-icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg class="nc-icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <a href="/chart" class="nc-btn nc-btn-secondary nc-btn-sm">Open chart</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="nc-auth-layout">
+    
+    <section class="nc-auth-panel nc-account-panel" data-account-panel aria-labelledby="account-title">
+      <div class="nc-auth-head">
+        <img class="nc-account-picture" data-profile-photo alt="" referrerpolicy="no-referrer" hidden>
+        <div>
+          <h1 id="account-title">Manage account</h1>
+          <div style="margin-top:6px;display:flex;gap:8px;flex-wrap:wrap;" data-avatar-controls hidden>
+            <input type="file" accept="image/*" hidden data-avatar-file>
+            <button type="button" class="nc-btn nc-btn-secondary nc-btn-sm" data-avatar-upload>Upload photo</button>
+            <button type="button" class="nc-btn nc-btn-secondary nc-btn-sm" data-avatar-reset hidden>Reset photo</button>
+          </div>
+        </div>
+      </div>
+      <p class="nc-auth-banner" data-account-status role="status">Loading your account…</p>
+      <form class="nc-auth-form" data-account-form hidden>
+        <div class="nc-field"><span>Email address</span><strong class="nc-account-email" data-profile-email></strong></div>
+        <label class="nc-field"><span>Display name</span>
+          <input class="nc-input" name="displayName" autocomplete="name" maxlength="48" required>
+        </label>
+        <button type="submit" class="nc-btn nc-btn-primary" disabled>Save changes</button>
+      </form>
+      <hr class="nc-account-separator">
+      <div class="nc-account-actions">
+        <a class="nc-btn nc-btn-secondary nc-btn-sm" href="/chart">Back to chart</a>
+        <button type="button" class="nc-btn nc-btn-secondary nc-btn-sm" data-profile-signout hidden>Sign out</button>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/account-page.mjs?v=3"></script>
+  <script type="module" src="/auth-ui.js"></script>
+</body>
+</html>

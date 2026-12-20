@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0c1117">
+  <title>NoobChart — Supercharts &amp; Bar Replay</title>
+  <link rel="icon" href="/brand/favicon.png?v=4" type="image/png" sizes="64x64">
+  <link rel="icon" href="/brand/favicon.svg?v=4" type="image/svg+xml">
+  <link rel="dns-prefetch" href="https://feed.noobchart.com">
+  <link rel="preconnect" href="https://feed.noobchart.com" crossorigin>
+  <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/chart-workspace.css">
+  <link rel="stylesheet" href="/workspace-ui.css">
+  <link rel="stylesheet" href="/account-menu.css">
+  <link rel="stylesheet" href="/chart-polish.css">
+  <link rel="stylesheet" href="/shadcn.css">
+  <link rel="modulepreload" href="/workspace-cloud.mjs">
+  <link rel="modulepreload" href="/account-menu.mjs">
+  <link rel="modulepreload" href="/chart-polish.mjs">
+  <link rel="modulepreload" href="/market-chart.js">
+  <link rel="modulepreload" href="/workspace-ui.js">
+  <link rel="modulepreload" href="/chart-ui.js">
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('noobchart_theme_v1');
+        if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+      } catch (e) {}
+    })();
+  </script>
+  <style>
+    @property --nc-candle-sweep { syntax: '<number>'; inherits: true; initial-value: 0; }
+    .nc-boot-curtain {
+      position: fixed;
+      inset: 0;
+      z-index: 2147483000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #111317;
+      color: rgba(248, 250, 252, 0.78);
+      transition: opacity .18s ease-out;
+      animation: ncBootFailsafe .3s 5s forwards;
+    }
+    html[data-theme="light"] .nc-boot-curtain {
+      background: #ffffff;
+      color: rgba(15, 23, 42, 0.78);
+    }
+    .nc-boot-curtain.is-revealed {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .nc-boot-curtain.is-revealed .nc-candle-loader {
+      opacity: 0;
+      transform: translateY(-6px) scale(.97);
+    }
+    .nc-boot-curtain.is-revealed .nc-candle-loader__mark,
+    .nc-boot-curtain.is-revealed .nc-candle-loader__status,
+    .nc-boot-curtain.is-revealed .nc-c-bar {
+      animation: none !important;
+    }
+    @keyframes ncBootFailsafe {
+      to { opacity: 0; visibility: hidden; pointer-events: none; }
+    }
+    .nc-candle-loader {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      pointer-events: none;
+      user-select: none;
+      transition: opacity .28s ease, transform .44s cubic-bezier(.2,.7,.2,1);
+    }
+    .nc-candle-loader__mark {
+      width: 140px;
+      height: 50px;
+      overflow: visible;
+      --nc-candle-sweep: 0;
+      animation: ncCandleSweep 1.6s cubic-bezier(.37, 0, .63, 1) infinite alternate both;
+    }
+    .nc-candle-loader__status {
+      font: 500 12px/1.2 Inter, -apple-system, BlinkMacSystemFont, sans-serif;
+      letter-spacing: .04em;
+      background: linear-gradient(90deg, rgba(163,168,179,.55) 0%, #f8fafc 50%, rgba(163,168,179,.55) 100%);
+      background-size: 200% auto;
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      animation: ncTextShine 2.2s linear infinite;
+    }
+    html[data-theme="light"] .nc-candle-loader__status {
+      background: linear-gradient(90deg, rgba(85,85,92,.6) 0%, #09090b 50%, rgba(85,85,92,.6) 100%);
+      background-size: 200% auto;
+      -webkit-background-clip: text;
+      background-clip: text;
+    }
+    .nc-c-bar {
+      --d: clamp(0, calc(1 - abs(var(--nc-candle-sweep) * 6 - var(--i)) * 0.48), 1);
+      opacity: calc(.22 + .78 * var(--d));
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: ncCandleFloat 2.4s cubic-bezier(.37, 0, .63, 1) var(--fd, 0ms) infinite both;
+    }
+    @keyframes ncCandleSweep { from { --nc-candle-sweep: 0; } to { --nc-candle-sweep: 1; } }
+    @keyframes ncCandleFloat {
+      0%, 100% { transform: translateY(-1.6px) scale(calc(1 + .12 * var(--d, 0))); }
+      50% { transform: translateY(1.6px) scale(calc(1 + .18 * var(--d, 0))); }
+    }
+    @keyframes ncLogoBreath {
+      0%, 100% { opacity: .78; transform: scale(.97); }
+      50% { opacity: 1; transform: scale(1.03); }
+    }
+    @keyframes ncTextShine { to { background-position: 200% center; } }
+  </style>
+</head>
+<body class="chart-page">
+  <div class="nc-boot-curtain" data-boot-curtain role="status" aria-label="Loading">
+    <div class="nc-candle-loader">
+      <svg class="nc-candle-loader__mark" viewBox="0 0 140 50" fill="none" aria-hidden="true">
+        <g class="nc-c-bar" style="--i:0;--fd:0ms">
+          <line x1="12" y1="12" x2="12" y2="38" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+          <rect x="8.5" y="18" width="7" height="12" rx="1" fill="#111317" stroke="currentColor" stroke-width="1.3"/>
+        </g>
+        <g class="nc-c-bar" style="--i:1;--fd:-400ms">
+          <line x1="31" y1="16" x2="31" y2="44" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+          <rect x="27.5" y="23" width="7" height="13" rx="1" fill="#111317" stroke="currentColor" stroke-width="1.3"/>
+        </g>
+        <g class="nc-c-bar" style="--i:2;--fd:-850ms">
+          <line x1="50" y1="9" x2="50" y2="41" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+          <rect x="46.5" y="15" width="7" height="19" rx="1" fill="currentColor"/>
+        </g>
+        <g class="nc-c-bar" style="--i:3;--fd:-1200ms">
+          <line x1="69" y1="13" x2="69" y2="35" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+          <rect x="65.5" y="18" width="7" height="10" rx="1" fill="currentColor"/>
+        </g>
+        <g class="nc-c-bar" style="--i:4;--fd:-1600ms">
+          <line x1="88" y1="7" x2="88" y2="34" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+          <rect x="84.5" y="13" width="7" height="14" rx="1" fill="#111317" stroke="currentColor" stroke-width="1.3"/>
+        </g>
+        <g class="nc-c-bar" style="--i:5;--fd:-2000ms">
+          <line x1="107" y1="10" x2="107" y2="39" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+          <rect x="103.5" y="16" width="7" height="16" rx="1" fill="currentColor"/>
+        </g>
+        <g class="nc-c-bar" style="--i:6;--fd:-2300ms">
+          <line x1="126" y1="17" x2="126" y2="43" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+          <rect x="122.5" y="23" width="7" height="12" rx="1" fill="#111317" stroke="currentColor" stroke-width="1.3"/>
+        </g>
+      </svg>
+      <div class="nc-candle-loader__status" data-boot-status>Loading</div>
+    </div>
+  </div>
+  <div class="tp-loadbar" aria-hidden="true"></div>
+
+  <main class="chart-workspace-shell" aria-label="Interactive chart workspace">
+    <div class="nc-tab-strip-host" data-nc-tab-strip-host aria-label="Workspace tabs"></div>
+    <div class="chart-stage">
+      <div class="vela-host"></div>
+      <div class="replay-dock" aria-label="Bar replay controls"></div>
+    </div>
+  </main>
+
+  <div class="chart-menu-popover account-menu" id="workspace-menu" data-chart-menu hidden role="menu" aria-label="Account and workspace menu">
+    <div class="account-identity" hidden>
+      <span class="account-avatar" data-account-avatar aria-hidden="true"></span>
+      <span class="account-text"><strong data-account-name></strong><small data-account-email></small></span>
+    </div>
+    <a class="cm-item nc-menu-signin" role="menuitem" data-account-sign-in href="/login?next=/chart">
+      <span class="inline-flex size-4 items-center justify-center" data-nc-menu-icon="login" aria-hidden="true"></span>
+      <span>Sign in / Sync workspace</span>
+    </a>
+    <hr class="nc-menu-divider" role="separator">
+    <button class="cm-item" type="button" role="menuitem" data-menu-help title="support@noobchart.com">
+      <span class="inline-flex size-4 items-center justify-center" data-nc-menu-icon="help" aria-hidden="true"></span>
+      <span>Help Center</span>
+      <span class="nc-menu-hint">support@noobchart.com</span>
+    </button>
+    <button class="cm-item" type="button" role="menuitem" data-menu-settings>
+      <span class="inline-flex size-4 items-center justify-center" data-nc-menu-icon="settings" aria-hidden="true"></span>
+      <span>Chart Settings</span>
+    </button>
+    <hr class="nc-menu-divider" role="separator">
+    <div class="cm-item" role="menuitemcheckbox" tabindex="0" aria-checked="false" data-menu-favbar>
+      <span class="inline-flex size-4 items-center justify-center" data-nc-menu-icon="pencil" aria-hidden="true"></span>
+      <span>Drawings panel</span>
+      <span class="nc-tv-switch" aria-hidden="true"><span class="nc-tv-switch-thumb"></span></span>
+    </div>
+    <div class="cm-item" role="menuitemcheckbox" tabindex="0" aria-checked="false" data-chart-theme-toggle>
+      <span class="inline-flex size-4 items-center justify-center" data-nc-menu-icon="moon" aria-hidden="true"></span>
+      <span>Dark theme</span>
+      <span class="nc-theme-state" aria-hidden="true"></span>
+    </div>
+    <button type="button" class="cm-item cm-item--danger" role="menuitem" data-account-sign-out hidden>
+      <span class="inline-flex size-4 items-center justify-center" data-nc-menu-icon="logout" aria-hidden="true"></span>
+      <span>Sign out</span>
+    </button>
+  </div>
+
+  <div class="csv-modal-backdrop" hidden>
+    <div class="csv-modal" role="dialog" aria-modal="true" aria-labelledby="csv-modal-title">
+      <div class="csv-modal-head">
+        <div>
+          <h2 id="csv-modal-title">Import Exness Ticks or OHLC CSV</h2>
+          <p>Parses locally in your browser and supports tick-by-tick Bar Replay.</p>
+        </div>
+        <button type="button" class="tp-icon-btn" data-csv-close aria-label="Close import dialog">✕</button>
+      </div>
+      <label class="csv-dropzone" data-csv-drop>
+        <input type="file" accept=".csv,.txt" class="csv-file-input" aria-label="Choose CSV file" data-csv-input>
+        <strong>Drop Exness Tick CSV or OHLC CSV here</strong>
+        <span>or click to choose file (`Exness,Symbol,Timestamp,Bid,Ask` or `time,open,high,low,close`)</span>
+      </label>
+      <div class="csv-modal-row">
+        <label class="csv-ticker-wrap">
+          <span>Fallback Ticker</span>
+          <input type="text" class="tp-input" value="XAUUSD" data-csv-ticker>
+        </label>
+        <button type="button" class="tp-btn tp-btn-accent" data-csv-demo>Load Exness XAUUSD Demo Ticks</button>
+      </div>
+      <div class="csv-modal-note">
+        Free public historical ticks from Exness (`exness.com/ticks`) work offline without API keys.
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/market-chart.js"></script>
+  <script type="module" src="/workspace-ui.js"></script>
+  <script type="module" src="/chart-ui.js"></script>
+</body>
+</html>

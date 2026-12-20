@@ -1,0 +1,387 @@
+/* ==========================================================================
+   NoobChart Design System Tokens
+   Japanese Precision × Professional Financial Technology
+   ========================================================================== */
+
+:root {
+  /* Fonts */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-brand: 'Space Grotesk', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'IBM Plex Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
+  --font-jp: 'Noto Sans JP', 'Hiragino Sans', 'Yu Gothic', sans-serif;
+  --nc-logo-plate: rgba(248, 250, 252, 0.90);
+  --nc-logo-stroke: #ffffff;
+  --nc-brand-stroke: #0B1220;
+
+  /* Dark Theme Primary Palette (Obsidian Carbon × Electric Cobalt) */
+  --bg-main: #111317;
+  --bg-secondary: #15181E;
+  --bg-surface: #191C22;
+  --bg-elevated: #232730;
+  --bg-glass: rgba(17, 19, 23, 0.84);
+  --bg-glass-strong: rgba(25, 28, 34, 0.94);
+
+  --border: #252933;
+  --border-subtle: rgba(243, 244, 246, 0.09);
+  --border-strong: #363C4A;
+
+  --text-primary: #F3F4F6;
+  --text-secondary: #A3A8B3;
+  --text-muted: #7C8290;
+
+  /* Rich Precision Cobalt Brand Accent */
+  --accent: #4D7CFF;
+  --accent-hover: #628DFF;
+  --accent-ink: #82A6FF;
+  --accent-soft: rgba(77, 124, 255, 0.14);
+  --accent-border: rgba(77, 124, 255, 0.36);
+
+  /* Financial Market Colors */
+  --bull: #089981;
+  --bull-soft: rgba(8, 153, 129, 0.14);
+  --bear: #F23645;
+  --bear-soft: rgba(242, 54, 69, 0.14);
+
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+  /* Shadows & Radii */
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 28px 72px rgba(0, 0, 0, 0.62);
+
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+
+  /* Layout */
+  --container-max: 1240px;
+  --nav-height: 60px;
+
+  color-scheme: dark;
+}
+
+html[data-theme="light"] {
+  --nc-logo-plate: rgba(248, 250, 252, 0.90);
+  --nc-logo-stroke: #ffffff;
+  --nc-brand-stroke: #0B1220;
+  --bg-main: #FFFFFF;
+  --bg-secondary: #F8F9FA;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #F4F4F5;
+  --bg-glass: rgba(255, 255, 255, 0.88);
+  --bg-glass-strong: rgba(255, 255, 255, 0.96);
+
+  --border: #E4E4E7;
+  --border-subtle: rgba(11, 11, 12, 0.08);
+  --border-strong: #D4D4D8;
+
+  --text-primary: #0B0B0C;
+  --text-secondary: #55555C;
+  --text-muted: #7B7F88;
+
+  --accent: #2F5BFF;
+  --accent-hover: #244BE0;
+  --accent-ink: #1D41C8;
+  --accent-soft: rgba(47, 91, 255, 0.10);
+  --accent-border: rgba(47, 91, 255, 0.28);
+
+  --bull: #089981;
+  --bull-soft: rgba(8, 153, 129, 0.12);
+  --bear: #F23645;
+  --bear-soft: rgba(242, 54, 69, 0.12);
+
+  --shadow-sm: 0 2px 8px rgba(23, 23, 25, 0.05);
+  --shadow-md: 0 12px 32px rgba(23, 23, 25, 0.08);
+  --shadow-lg: 0 28px 64px rgba(23, 23, 25, 0.12);
+
+  color-scheme: light;
+}
+
+/* Base Reset */
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+  -webkit-text-size-adjust: 100%;
+  background: var(--bg-main);
+  color: var(--text-primary);
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-sans);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  font-size: 16px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  background: var(--bg-main);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow-x: hidden;
+  transition: background-color 220ms ease, color 220ms ease;
+}
+
+img, svg, canvas {
+  display: block;
+}
+
+a {
+  color: inherit;
+}
+
+button, input, textarea, select {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* Tabular Numbers & Japanese Typography */
+.tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.nc-jp {
+  font-family: var(--font-jp);
+  letter-spacing: 0.16em;
+  font-weight: 500;
+}
+
+/* Container */
+.nc-container {
+  width: 100%;
+  max-width: var(--container-max);
+  margin: 0 auto;
+  padding-inline: 28px;
+}
+
+@media (max-width: 768px) {
+  .nc-container {
+    padding-inline: 18px;
+  }
+}
+
+/* Official NoobChart Stack/Stick Mark (Transparent, Zero Backdrop Circle) */
+.nc-samurai-seal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 0;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  flex: none;
+  aspect-ratio: 1 / 1;
+  overflow: visible;
+  box-shadow: none;
+  color: var(--text-primary);
+}
+
+html[data-theme="light"] .nc-samurai-seal {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--text-primary);
+}
+
+.nc-samurai-seal img,
+.nc-samurai-seal svg {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  user-select: none;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 4px rgba(11, 18, 32, 0.22));
+}
+
+html[data-theme="light"] .nc-samurai-seal img,
+html[data-theme="light"] .nc-samurai-seal svg {
+  filter: drop-shadow(0 1px 4px rgba(11, 18, 32, 0.22));
+}
+
+.nc-samurai-seal--sm { width: 28px; height: 28px; padding: 0; }
+.nc-samurai-seal--md { width: 38px; height: 38px; padding: 0; }
+.nc-samurai-seal--lg { width: 64px; height: 64px; padding: 0; }
+.nc-samurai-seal--hero {
+  width: 100%;
+  max-width: 280px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .nc-samurai-seal--hero {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+/* Precision Buttons (minimal radius, sharp hierarchy, restrained fills) */
+.nc-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    transform 120ms var(--ease-out),
+    box-shadow 150ms ease;
+}
+
+.nc-btn-lg {
+  height: 44px;
+  padding: 0 22px;
+  font-size: 14px;
+}
+
+.nc-btn-sm {
+  height: 34px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+.nc-btn-primary {
+  background: var(--text-primary);
+  color: var(--bg-main);
+  border-color: transparent;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
+}
+
+.nc-btn-secondary {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.nc-btn-ghost {
+  background: transparent;
+  color: var(--text-secondary);
+  border-color: transparent;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .nc-btn-primary:hover {
+    opacity: 0.9;
+    box-shadow: 0 6px 24px rgba(77, 124, 255, 0.22);
+  }
+  .nc-btn-secondary:hover {
+    background: var(--bg-elevated);
+    border-color: var(--text-muted);
+  }
+  .nc-btn-ghost:hover {
+    color: var(--text-primary);
+    background: var(--border-subtle);
+  }
+}
+
+.nc-btn:active {
+  transform: scale(0.97);
+}
+
+.nc-btn[disabled] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* Status Badges */
+.nc-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+}
+
+.nc-badge--live {
+  color: var(--bull);
+  background: var(--bull-soft);
+  border-color: rgba(38, 166, 154, 0.28);
+}
+
+.nc-badge--live::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--bull);
+}
+
+.nc-badge--demo {
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  border-color: var(--border);
+}
+
+.nc-badge--planned {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+/* Form Controls */
+.nc-input {
+  width: 100%;
+  height: 42px;
+  padding: 0 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-size: 14px;
+  transition: border-color 160ms ease, box-shadow 160ms ease, background-color 160ms ease;
+}
+
+.nc-input:hover {
+  border-color: var(--text-muted);
+}
+
+.nc-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* Up / Down Financial Helpers */
+.is-up { color: var(--bull); }
+.is-down { color: var(--bear); }

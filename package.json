@@ -1,0 +1,47 @@
+{
+  "name": "noobchart",
+  "version": "1.0.0",
+  "description": "NoobChart — Fast local-first TradingView-class supercharts, bar replay, custom colors, indicators & paper trading (noobchart.com)",
+  "scripts": {
+    "build:css": "tailwindcss -i src/styles/shadcn.css -o public/shadcn.css --minify",
+    "build": "node build.mjs && npm run build:css",
+    "start": "node server.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src market-chart.js home.js chart/alerts-manager.js chart/settings-modal.js chart/vela-templates.js chart/watchlist.js workspace-cloud.mjs",
+    "dev": "npm run build && npx serve public -l 4173"
+  },
+  "type": "module",
+  "private": true,
+  "dependencies": {
+    "@base-ui/react": "^1.9.0",
+    "@luxalgo/vela": "0.10.19",
+    "@luxalgo/vela-pinets": "^0.3.5",
+    "@number-flow/react": "^0.6.2",
+    "@supabase/supabase-js": "^2.120.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "cmdk": "^1.1.1",
+    "lucide-react": "^1.85.0",
+    "motion": "^14.14.0",
+    "pinets": "^0.13.1",
+    "radix-ui": "^1.8.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-resizable-panels": "^4.27.0",
+    "sonner": "^2.0.8",
+    "tailwind-merge": "^3.7.2",
+    "vaul": "^1.1.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@tailwindcss/cli": "^4.3.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "0.28.2",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.74.0"
+  }
+}

@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Markets Directory — NoobChart</title>
+  <meta name="description" content="Explore Crypto, Forex, Commodities, Indices, Stocks, and Futures instruments in NoobChart.">
+  <link rel="icon" href="/brand/favicon.png?v=4" type="image/png" sizes="64x64">
+  <link rel="icon" href="/brand/favicon.svg?v=4" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700;800&family=Noto+Sans+JP:wght@400;500;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/design-tokens.css">
+  <link rel="stylesheet" href="/brand-motion.css">
+  <link rel="stylesheet" href="/home.css">
+  <link rel="stylesheet" href="/shadcn.css">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('noobchart_theme_v1');
+        if (saved === 'light' || saved === 'dark') document.documentElement.setAttribute('data-theme', saved);
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+  <header class="nc-nav is-scrolled">
+    <div class="nc-container nc-nav-inner">
+      <a href="/" class="nc-brand">
+        <span class="nc-samurai-seal nc-samurai-seal--sm">
+          <svg viewBox="0 0 32 32" width="28" height="28" fill="none" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="7.5" fill="rgba(248,250,252,0.92)" stroke="#0B1220" stroke-width="2.2"/><path d="M8.5 5.2v3.1M8.5 23.7v3.1M23.5 5.2v3.1M23.5 23.7v3.1" stroke="#0B1220" stroke-width="2" stroke-linecap="round"/><rect x="6.5" y="8" width="4" height="16" rx="1.2" fill="#0B1220" stroke="#FFFFFF" stroke-width="1.45" style="paint-order:stroke fill"/><rect x="21.5" y="8" width="4" height="16" rx="1.2" fill="#0B1220" stroke="#FFFFFF" stroke-width="1.45" style="paint-order:stroke fill"/><path d="M9.6 8h4.1l8.7 16h-4.1L9.6 8Z" fill="#FF2E43" stroke="#FFFFFF" stroke-width="1.6" stroke-linejoin="round" style="paint-order:stroke fill"/></svg>
+        </span>
+        <span class="nc-brand-word">NoobChart</span>
+      </a>
+      <nav class="nc-nav-links" aria-label="Primary">
+        <a href="/" class="nc-nav-link">Home</a>
+        <a href="/markets" class="nc-nav-link" style="color:var(--text-primary);">Markets</a>
+        <a href="/#charting" class="nc-nav-link">Charting</a>
+        <a href="/#features" class="nc-nav-link">Features</a>
+      </nav>
+      <div class="nc-nav-actions">
+        <button type="button" class="nc-theme-btn" data-theme-toggle aria-label="Toggle color theme">
+          <svg class="nc-icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg class="nc-icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <div class="nc-nav-auth" data-nav-guest>
+          <a href="/login?next=/markets" class="nc-btn nc-btn-ghost nc-btn-sm">Sign In</a>
+          <a href="/signup?next=/markets" class="nc-btn nc-btn-secondary nc-btn-sm">Create Account</a>
+        </div>
+        <div class="nc-nav-auth" data-nav-user hidden>
+          <span class="nc-user-chip tabular" data-nav-email>Account</span>
+          <button type="button" class="nc-btn nc-btn-ghost nc-btn-sm" data-nav-signout>Sign Out</button>
+        </div>
+        <a href="/chart" class="nc-btn nc-btn-primary nc-btn-sm">Open Chart</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="nc-subhero">
+      <div class="nc-container">
+        <span class="nc-eyebrow">Market Directory</span>
+        <h1>Global Instruments Overview</h1>
+        <p>Filter real-time cryptocurrency pairs, foreign exchange benchmarks, commodities, indices, and Indian equities before launching the terminal.</p>
+      </div>
+    </section>
+
+    <section class="nc-section" style="padding-top: 36px;">
+      <div class="nc-container">
+        <div class="nc-markets-toolbar">
+          <div class="nc-market-tabs" style="margin-bottom:0;" role="tablist" data-mk-tabs></div>
+          <input type="search" class="nc-input nc-search-input" placeholder="Search symbol or instrument…" aria-label="Search symbols" data-mk-search>
+        </div>
+
+        <div class="nc-market-board">
+          <div class="nc-market-table-wrap">
+            <table class="nc-market-table">
+              <thead>
+                <tr>
+                  <th>Instrument</th>
+                  <th>Category</th>
+                  <th>Last Price</th>
+                  <th>24h Change</th>
+                  <th class="nc-hide-sm">24h Range</th>
+                  <th class="nc-hide-xs">Trend</th>
+                  <th>Source</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody data-mk-tbody></tbody>
+            </table>
+          </div>
+          <div class="nc-market-footnote">
+            <span>Real-time quotes stream directly into the workspace alongside curated multi-asset benchmark feeds.</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/markets-page.js"></script>
+  <script type="module" src="/markets-ui.js"></script>
+</body>
+</html>

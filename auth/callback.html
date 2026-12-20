@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NoobChart</title>
+  <link rel="icon" href="/brand/favicon.png?v=4" type="image/png" sizes="64x64">
+  <link rel="icon" href="/brand/favicon.svg?v=4" type="image/svg+xml">
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('noobchart_theme_v1');
+        if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+      } catch (e) {}
+    })();
+  </script>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #111317;
+      color: #f3f4f6;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    html[data-theme="light"], html[data-theme="light"] body {
+      background: #ffffff;
+      color: #0b0b0c;
+    }
+    .nc-auth-boot {
+      min-height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      padding: 24px;
+      box-sizing: border-box;
+    }
+    .nc-auth-spin {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      border: 2.2px solid rgba(148, 163, 184, 0.25);
+      border-top-color: #4d7cff;
+      animation: ncSpin 0.7s linear infinite;
+    }
+    @keyframes ncSpin {
+      to { transform: rotate(360deg); }
+    }
+    .nc-auth-err {
+      text-align: center;
+      max-width: 360px;
+      font-size: 13.5px;
+      line-height: 1.5;
+      color: #94a3b8;
+    }
+    .nc-auth-err a {
+      display: inline-block;
+      margin-top: 12px;
+      padding: 8px 16px;
+      border-radius: 8px;
+      background: #4d7cff;
+      color: #ffffff;
+      font-weight: 600;
+      font-size: 13px;
+      text-decoration: none;
+    }
+  </style>
+</head>
+<body>
+  <main class="nc-auth-boot">
+    <div class="nc-auth-spin" data-cb-spin aria-label="Loading"></div>
+    <div class="nc-auth-err" data-cb-err hidden>
+      <p data-cb-msg></p>
+      <a href="/login" data-cb-fallback>Return to Sign In</a>
+    </div>
+  </main>
+  <script type="module" src="/auth-callback.js"></script>
+</body>
+</html>

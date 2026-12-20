@@ -1,0 +1,240 @@
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
+
+:root,
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --background: #08090b;
+  --foreground: #f5f4f0;
+  --card: #16181d;
+  --card-foreground: #f5f4f0;
+  --popover: #16181d;
+  --popover-foreground: #f5f4f0;
+  --primary: #c91d37;
+  --primary-foreground: #ffffff;
+  --secondary: #1d2027;
+  --secondary-foreground: #f5f4f0;
+  --muted: #16181d;
+  --muted-foreground: #9b9ea6;
+  --nc-ui-accent: #1d2027;
+  --accent-foreground: #f5f4f0;
+  --destructive: #ef5350;
+  --destructive-foreground: #ffffff;
+  --border: #252830;
+  --input: #343844;
+  --ring: #c91d37;
+  --radius: 0.625rem;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+  --background: #f5f4f0;
+  --foreground: #111216;
+  --card: #ffffff;
+  --card-foreground: #111216;
+  --popover: #ffffff;
+  --popover-foreground: #111216;
+  --primary: #c91d37;
+  --primary-foreground: #ffffff;
+  --secondary: #ebe9e3;
+  --secondary-foreground: #111216;
+  --muted: #ebe9e3;
+  --muted-foreground: #5a5d66;
+  --nc-ui-accent: #ebe9e3;
+  --accent-foreground: #111216;
+  --destructive: #d63b38;
+  --destructive-foreground: #ffffff;
+  --border: #ddd9d0;
+  --input: #c5c0b5;
+  --ring: #c91d37;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--nc-ui-accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  --animate-shiny-text: shiny-text 8s infinite;
+  @keyframes shiny-text {
+  0%, 90%, 100% {
+    background-position: calc(-100% - var(--shiny-width)) 0;
+    }
+  30%, 60% {
+    background-position: calc(100% + var(--shiny-width)) 0;
+    }
+  }
+}
+
+@layer base {
+  .nc-ui,
+  [data-slot="dialog-content"],
+  [data-slot="context-menu-content"],
+  [data-slot="context-menu-sub-content"],
+  [data-slot="dropdown-menu-content"],
+  [data-slot="dropdown-menu-sub-content"],
+  [data-slot="popover-content"],
+  [data-sonner-toaster],
+  [cmdk-root],
+  [data-vaul-drawer] {
+    color: var(--foreground);
+  }
+
+  .nc-ui dd,
+  .nc-ui dl {
+    margin: 0;
+  }
+
+  .nc-ui *,
+  [data-slot="dialog-content"] *,
+  [data-slot="context-menu-content"] *,
+  [data-slot="context-menu-sub-content"] *,
+  [data-slot="dropdown-menu-content"] *,
+  [data-slot="dropdown-menu-sub-content"] *,
+  [data-slot="popover-content"] *,
+  [data-sonner-toaster] *,
+  [cmdk-root] *,
+  [data-vaul-drawer] * {
+    border-color: var(--border);
+    box-sizing: border-box;
+  }
+
+  .nc-ui button,
+  .nc-ui input,
+  .nc-ui select,
+  .nc-ui textarea,
+  [data-slot="dialog-content"] button,
+  [data-slot="dialog-content"] input,
+  [data-slot="context-menu-content"] button,
+  [data-slot="context-menu-sub-content"] button,
+  [data-slot="dropdown-menu-content"] button,
+  [data-slot="dropdown-menu-sub-content"] button,
+  [data-slot="popover-content"] button,
+  [cmdk-root] button,
+  [cmdk-root] input {
+    font: inherit;
+    letter-spacing: inherit;
+    color: inherit;
+  }
+
+  .nc-ui button,
+  [data-slot="dialog-content"] button,
+  [data-slot="context-menu-content"] button,
+  [data-slot="context-menu-sub-content"] button,
+  [data-slot="dropdown-menu-content"] button,
+  [data-slot="dropdown-menu-sub-content"] button,
+  [data-slot="popover-content"] button,
+  [cmdk-root] button {
+    appearance: none;
+    border-width: 0;
+    border-style: solid;
+    background-color: transparent;
+    background-image: none;
+    padding: 0;
+  }
+}
+
+/* Native touch, razor-sharp typography & animation craft polish (emil-design-eng / mobile-native) */
+html,
+body,
+.nc-ui,
+.vela-workspace,
+.account-menu {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  font-optical-sizing: auto;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nc-ui dd,
+  .nc-ui dl {
+    margin: 0;
+  }
+
+  .nc-ui *,
+  .nc-motion-safe * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+/* Command palette & toast layering above Vela canvas */
+[data-sonner-toaster] {
+  z-index: 2147483500 !important;
+}
+
+.nc-cmdk-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483200;
+  background: rgba(9, 9, 11, 0.56);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: min(14vh, 110px) 16px 16px;
+}
+
+.nc-cmdk-dialog {
+  width: min(100%, 580px);
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+
+[cmdk-input]:focus,
+[cmdk-input]:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+@keyframes nc-shiny-text {
+  0%, 90%, 100% {
+    background-position: calc(-100% - var(--shiny-width)) 0;
+  }
+  30%, 60% {
+    background-position: calc(100% + var(--shiny-width)) 0;
+  }
+}
+
+.animate-shiny-text {
+  animation: nc-shiny-text 8s infinite;
+}
+
+@keyframes nc-border-beam {
+  to {
+    offset-distance: 100%;
+  }
+}

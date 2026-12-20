@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sign in — NoobChart</title>
+  <link rel="icon" href="/brand/favicon.png?v=4" type="image/png" sizes="64x64">
+  <link rel="icon" href="/brand/favicon.svg?v=4" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700;800&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/design-tokens.css?v=1797536971029">
+  <link rel="stylesheet" href="/home.css?v=1797536971029">
+  <link rel="stylesheet" href="/shadcn.css?v=1797536971029">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('noobchart_theme_v1');
+        if (saved === 'light' || saved === 'dark') document.documentElement.setAttribute('data-theme', saved);
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/auth-layout.css?v=1797536971029">
+</head>
+<body class="nc-auth-screen nc-tv-auth" data-auth-initial="signin">
+  <main class="nc-tv-layout">
+    <section class="nc-tv-hero" aria-hidden="true">
+      <img src="/auth-ink.webp" alt="" width="880" height="1100" fetchpriority="high">
+      <div class="nc-tv-hero-scrim"></div>
+      <div class="nc-tv-hero-copy">
+        <span class="nc-tv-hero-badge">NoobChart Terminal</span>
+        <h2>Look first.<br>Then trade structure.</h2>
+      </div>
+    </section>
+
+    <section class="nc-tv-stage">
+      <div class="nc-tv-slot" data-auth-mount></div>
+    </section>
+  </main>
+
+  <script type="module" src="/auth-page.js?v=1797536971029"></script>
+</body>
+</html>
