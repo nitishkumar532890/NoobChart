@@ -75,15 +75,15 @@ export function createFeed(enabled=false) {
    const idle=now-lastClientTickPoll>6000;
    const hasUrgent=Array.isArray(urgentSymbols)&&urgentSymbols.length>0;
    // Poll batched SNAPSHOT quotes immediately for newly watched symbols (coins/pairs with no push tick yet)
-   // and every 850ms for any active symbol stalled >1.5s.
-   if(!hasUrgent&&now-lastSnapSent<(idle?4000:850))return;
+   // and every 500ms rotating fairly across active symbols stalled >0.8s so no pair ever freezes.
+   if(!hasUrgent&&now-lastSnapSent<(idle?4000:500))return;
    lastSnapSent=now;
-   const src=hasUrgent?urgentSymbols:idle?seeds:activeSymbols.size?[...activeSymbols]:[...watches].slice(-12);
+   const src=hasUrgent?urgentSymbols:idle?seeds:activeSymbols.size?[...activeSymbols]:[...watches].slice(-24);
    const names=src.filter(t=>{
      if(!watches.has(t)||!symbols.has(t))return false;
-     if(now-(lastSymSnap.get(t)||0)<900)return false;
-     return now-(quotes.get(t)?.time||0)>=1500;
-   }).slice(0,12);
+     if(now-(lastSymSnap.get(t)||0)<550)return false;
+     return now-(quotes.get(t)?.time||0)>=800;
+   }).sort((a,b)=>(lastSymSnap.get(a)||0)-(lastSymSnap.get(b)||0)).slice(0,12);
    if(names.length){
      for(const t of names)lastSymSnap.set(t,now);
      child.stdin.write('snap '+names.map(t=>symbols.get(t).name).join(' ')+'\n');
@@ -256,7 +256,7 @@ export function createFeed(enabled=false) {
    if(p.op==='symbols')return {...status,symbols:[...symbols.values()]};
    if(p.op==='ticks'){
      lastClientTickPoll=Date.now();
-     const wanted=new Set(String(p.symbol||'').split(',').slice(0,12).filter(Boolean));
+     const wanted=new Set(String(p.symbol||'').split(',').slice(0,24).filter(Boolean));
      if(wanted.size)activeSymbols=wanted;
      const urgent=[];
      for(const t of wanted){

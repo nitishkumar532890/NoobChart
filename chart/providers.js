@@ -476,12 +476,14 @@ function wrapWithFastCache(providerId, factory) {
               const key = makeBarsKey(providerId, ticker, timeframe, range || {});
               const hit = isLiveTail ? barCache.get(key) : null;
               const age = hit ? Date.now() - hit.at : Infinity;
-              const cachedBars = hit && age < LIVE_BAR_STALE_MS ? hit.bars : null;
+              // TradingView REA atomic load: only paint cached live-tail bars immediately
+              // when truly fresh (<= 6s). Older RAM/disk snapshots never flash ahead of fresh broker data.
+              const cachedBars = hit && age < LIVE_BAR_CACHE_TTL_MS ? hit.bars : null;
               let paintedInitial = false;
               if (cachedBars?.length) {
                 paintedInitial = true;
                 onBatch?.([...cachedBars.slice(-target)]);
-                if (hit && age < LIVE_BAR_CACHE_TTL_MS && cachedBars.length >= target) {
+                if (cachedBars.length >= target) {
                   return cachedBars.slice(-target);
                 }
               } else if (isLiveTail && range?.from == null && typeof globalThis.__ncDesktopCache?.getBars === 'function') {
@@ -490,8 +492,7 @@ function wrapWithFastCache(providerId, factory) {
                     Promise.resolve(globalThis.__ncDesktopCache.getBars(key, target)),
                     new Promise((r) => setTimeout(() => r(null), 180)),
                   ]);
-                  const diskMaxAge = DESKTOP_DISK_LIVE_TTL_MS;
-                  if (diskHit?.bars?.length && Date.now() - (diskHit.at || 0) < diskMaxAge) {
+                  if (diskHit?.bars?.length && Date.now() - (diskHit.at || 0) < LIVE_BAR_CACHE_TTL_MS) {
                     paintedInitial = true;
                     touchCache(key, { bars: diskHit.bars, at: diskHit.at });
                     onBatch?.([...diskHit.bars.slice(-target)]);

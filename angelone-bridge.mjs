@@ -98,6 +98,9 @@ function mapInterval(tf) {
     if (mins % 10 === 0) return { interval: 'TEN_MINUTE', baseMs: 600_000, lookbackDays: 85 };
     if (mins % 5 === 0) return { interval: 'FIVE_MINUTE', baseMs: 300_000, lookbackDays: 75 };
     if (mins % 3 === 0) return { interval: 'THREE_MINUTE', baseMs: 180_000, lookbackDays: 45 };
+    // Coarse fallback for very wide custom intervals (e.g. 287m) so AngelOne returns ~140 days instead of 25d of 1m.
+    if (mins >= 120) return { interval: 'FIFTEEN_MINUTE', baseMs: 900_000, lookbackDays: 140 };
+    if (mins >= 45) return { interval: 'FIVE_MINUTE', baseMs: 300_000, lookbackDays: 75 };
     return { interval: 'ONE_MINUTE', baseMs: 60_000, lookbackDays: 25 };
   }
   return { interval: 'FIFTEEN_MINUTE', baseMs: 900_000, lookbackDays: 140 };

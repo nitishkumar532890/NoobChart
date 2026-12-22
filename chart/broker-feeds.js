@@ -109,6 +109,7 @@ async function fetchBrokerBarsWithRetry(url, opts = {}, timeoutMs = 20_000) {
       const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
       if (!res.ok) {
         lastErr = new Error(`HTTP ${res.status}`);
+        if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) throw lastErr;
         if (attempt < 2) await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
         continue;
       }
@@ -532,6 +533,31 @@ export function createBlackBullProvider() {
   return createCtraderProvider('blackbull', 'BlackBull');
 }
 
+const INDIA_CORE_FALLBACK = [
+  { ticker: 'BANKNIFTY', description: 'Nifty Bank Index (NSE)', type: 'index', digits: 2, live: true },
+  { ticker: 'NIFTY50', description: 'Nifty 50 Index (NSE)', type: 'index', digits: 2, live: true },
+  { ticker: 'FINNIFTY', description: 'Nifty Financial Services (NSE)', type: 'index', digits: 2, live: true },
+  { ticker: 'SENSEX', description: 'S&P BSE Sensex Index', type: 'index', digits: 2, live: true },
+  { ticker: 'INDIAVIX', description: 'India VIX Volatility Index', type: 'index', digits: 2, live: true },
+  { ticker: 'RELIANCE', description: 'Reliance Industries Ltd (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'TCS', description: 'Tata Consultancy Services (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'HDFCBANK', description: 'HDFC Bank Ltd (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'ICICIBANK', description: 'ICICI Bank Ltd (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'SBIN', description: 'State Bank of India (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'INFY', description: 'Infosys Ltd (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'BHARTIARTL', description: 'Bharti Airtel Ltd (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'ITC', description: 'ITC Ltd (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'LT', description: 'Larsen & Toubro Ltd (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'KOTAKBANK', description: 'Kotak Mahindra Bank (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'AXISBANK', description: 'Axis Bank Ltd (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'BAJFINANCE', description: 'Bajaj Finance Ltd (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'MARUTI', description: 'Maruti Suzuki India (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'SUNPHARMA', description: 'Sun Pharmaceutical (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'TITAN', description: 'Titan Company Ltd (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'TATASTEEL', description: 'Tata Steel Ltd (NSE)', type: 'stock', digits: 2, live: true },
+  { ticker: 'WIPRO', description: 'Wipro Ltd (NSE)', type: 'stock', digits: 2, live: true },
+];
+
 export function createIndiaYahooProvider() {
   const hub = createSseTickHub(apiUrl('/api/india/stream'));
   const lastBarBySeries = new Map();
@@ -556,25 +582,27 @@ export function createIndiaYahooProvider() {
       };
     },
     async listSymbols() {
-      if (cached.list && Date.now() - cached.at < 120_000) return cached.list;
+      if (cached.list?.length && Date.now() - cached.at < 120_000) return cached.list;
       if (cached.inflight) return cached.inflight;
-      cached.inflight = fetch(apiUrl('/api/india/symbols'), { signal: AbortSignal.timeout(10_000) })
-        .then(async (res) => {
-          if (!res.ok) return cached.list || [];
-          const json = await res.json();
-          const list = json.symbols || [];
+      const loadOnce = async () => {
+        const res = await fetch(apiUrl('/api/india/symbols'), { signal: AbortSignal.timeout(12_000) });
+        if (!res.ok) return [];
+        const json = await res.json();
+        return Array.isArray(json.symbols) ? json.symbols : [];
+      };
+      cached.inflight = loadOnce()
+        .then((list) => (list.length ? list : loadOnce()))
+        .then((list) => {
           if (list.length) {
             cached.at = Date.now();
             cached.list = list;
             try { localStorage?.setItem('nc_syms_v1:india', JSON.stringify({ at: cached.at, list })); } catch {}
+            return list;
           }
-          cached.inflight = null;
-          return list;
+          return cached.list?.length ? cached.list : INDIA_CORE_FALLBACK;
         })
-        .catch(() => {
-          cached.inflight = null;
-          return cached.list || [];
-        });
+        .catch(() => (cached.list?.length ? cached.list : INDIA_CORE_FALLBACK))
+        .finally(() => { cached.inflight = null; });
       return cached.inflight;
     },
     async getSymbolInfo(ticker) {
@@ -612,8 +640,15 @@ export function createIndiaYahooProvider() {
       return normalizeBrokerBars(bars);
     },
     subscribe(ticker, timeframe, onBar) {
-      const seriesKey = `${String(ticker).toUpperCase()}:${timeframe}`;
-      return createBarSubscription(hub, () => lastBarBySeries.get(seriesKey) || null, ticker, timeframe, onBar);
+      const clean = String(ticker || '').toUpperCase();
+      const seriesKey = `${clean}:${timeframe}`;
+      const type = /NIFTY|SENSEX|VIX/i.test(clean) ? 'index' : 'stock';
+      // Always tag with INDIA: prefix so NSE 09:15–15:30 IST session boundaries apply
+      // (without it, stocks like RELIANCE/TCS wrongly fell back to 24x5 fx_1700!).
+      return createBarSubscription(hub, () => lastBarBySeries.get(seriesKey) || null, `INDIA:${clean}`, timeframe, onBar, type, (bar) => {
+        const prev = lastBarBySeries.get(seriesKey);
+        if (!prev || bar.time >= prev.time) lastBarBySeries.set(seriesKey, bar);
+      }, type);
     },
   };
 }

@@ -875,7 +875,7 @@
         const isIntraday=['1','2','3','5','15','30','60','120','240'].includes(tf);
         const alignedPrev=tf==='120'||tf==='240'?(prev.time%3600000===0):(prev.time%step===0);
         const continuous=isIntraday&&alignedPrev&&q.time<prev.time+step*2&&
-          now>=prev.time+step&&now-q.time<12000&&now-(keyEmitAt.get(key)||0)<Math.max(20000,step+15000)&&
+          now>=prev.time+step&&now-q.time<18000&&now-(keyEmitAt.get(key)||0)<Math.max(20000,step+15000)&&
           (keyEmitAt.get(key)||0)>0&&
           !rolling.has(key)&&!['closed','holiday'].includes(marketState(symbol,q.time));
         if(!continuous){confirmRollover(key,symbol,tf,q,set);continue}
@@ -1067,18 +1067,15 @@
     const ttl=spec.unit==='MO'||spec.unit==='W'||spec.unit==='D'?600000:120000;
     if(liveTail){
       const hit=barMemo.get(memoKey);
-      if(hit?.rows?.length&&currentPeriod(hit.rows.at(-1),spec.canonical,Date.now(),symbol)&&Date.now()-hit.at<ttl){
+      const liveQ=quotes.get(symbol);
+      const qFresh=!cfg.primary||!liveQ||Date.now()-liveQ.time<8000;
+      const hitFresh=Boolean(hit?.rows?.length&&currentPeriod(hit.rows.at(-1),spec.canonical,Date.now(),symbol)&&Date.now()-hit.at<12000&&qFresh);
+      if(hitFresh){
         const snap=hit.rows.slice(-reqLimit);
         if(!heads.has(key)||heads.get(key).time<snap.at(-1).time)updateTail(key,snap.at(-1));
         liveReady.add(key);
         onBatch?.([...snap]);
         if(snap.length>=reqLimit||hit.complete)return snap;
-      }else if(onBatch){
-        const rawCached=customRawMemo.get(rawKey)?.rows||barMemo.get(rawKey+':0')?.rows;
-        if(rawCached?.length){
-          const derived=aggregateCustomBars(rawCached,spec,symbol,true).slice(-reqLimit);
-          if(derived.length&&currentPeriod(derived.at(-1),spec.canonical,Date.now(),symbol))onBatch([...derived]);
-        }
       }
     }
     const maxRounds=onBatch?(spec.ratio>20?14:12):(spec.ratio>20?6:8);
@@ -1205,55 +1202,58 @@
         }
       };
       if(isLiveTail){
+        // TradingView REA atomic load: only serve cached bars immediately when genuinely
+        // fresh (< 12s) with a live quote (< 8s). Otherwise wait for fresh history + live bid
+        // together so the chart NEVER flashes old history and jumps to live after a delay.
         const hit=barMemo.get(memoKey);
-        const ttl=tf==='D'||tf==='W'||tf==='M'?600000:120000;
         const isIntraday=!['D','W','M'].includes(tf);
         const hitTail=hit?.rows?.at(-1);
         const nowMs=Date.now();
+        const qNow=quotes.get(symbol);
+        const qFresh=!cfg.primary||!isIntraday||isEquityTicker(symbol)||isWeekendClosedNow(nowMs)||
+          Boolean(qNow&&nowMs-qNow.time<8000);
         const staleHitTail=isIntraday&&!isEquityTicker(symbol)&&!isWeekendClosedNow(nowMs)&&
           (!hitTail||nowMs-hitTail.time>=Math.max(tfStepMs(tf)*2,120000));
         const badFlatPreview=isIntraday&&!isEquityTicker(symbol)&&isFlatZeroVolBar(hitTail)&&nowMs-hitTail.time>=tfStepMs(tf);
-        if(hit?.rows?.length&&!badFlatPreview&&!staleHitTail&&(!cfg.primary||currentPeriod(hitTail,tf,nowMs,symbol))){
+        const atomicFreshMs=tf==='D'||tf==='W'||tf==='M'?60000:12000;
+        if(hit?.rows?.length&&!badFlatPreview&&!staleHitTail&&qFresh&&nowMs-hit.at<atomicFreshMs&&(!cfg.primary||currentPeriod(hitTail,tf,nowMs,symbol))){
           const snap=hit.rows.slice(-target);
           preview=snap;
           onBatch?.([...snap]);
-          const lastT=snap.at(-1)?.time||0;
-          const isStaleTail=tf!=='D'&&tf!=='W'&&tf!=='M'&&Date.now()-lastT>tfStepMs(tf)*1.5;
-          if(!isStaleTail&&Date.now()-hit.at<ttl){
-            if(snap.length>=target||hit.complete){
-              const key=symbol+':'+tf;
-              if(!heads.has(key)||cfg.primary&&heads.get(key).time<snap.at(-1).time)updateTail(key,snap.at(-1));
-              liveReady.add(key);
-              return snap;
-            }
-            if(snap.length>=headLimit)bars=snap;
+          if(snap.length>=target||hit.complete){
+            const key=symbol+':'+tf;
+            if(!heads.has(key)||cfg.primary&&heads.get(key).time<snap.at(-1).time)updateTail(key,snap.at(-1));
+            liveReady.add(key);
+            return snap;
           }
-        }else if(!cfg.primary&&(tf==='2'||tf==='3')&&barMemo.get(symbol+':1:0')?.rows?.length>=Number(tf)*120){
-          const derived=deriveBarsFrom1m(barMemo.get(symbol+':1:0').rows,Number(tf)).slice(-target);
-          if(derived.length){preview=derived;onBatch?.([...derived]);}
+          if(snap.length>=headLimit)bars=snap;
         }
       }
       if(!bars){
-        const request=fetchBarSlice(symbol,tf,range||{},headLimit);
-        // Show only confirmed history while the new live snapshot is in flight.
-        // A late preview must never overwrite a fresh result or change live heads.
-        let finished=false;
-        if(isLiveTail&&onBatch&&(!barMemo.has(memoKey)||cfg.primary&&!preview)){
-          void call('preview',{symbol,tf,limit:String(target)}).then(res=>{
-            if(finished||opts?.signal?.aborted)return;
-            const rows=cleanBars(res?.bars,tf,symbol).slice(-target);
-            const pTail=rows.at(-1);
-            const nowMs=Date.now();
-            const isIntraday=tf!=='D'&&tf!=='W'&&tf!=='M';
-            const badFlat=isIntraday&&!isEquityTicker(symbol)&&isFlatZeroVolBar(pTail)&&nowMs-pTail.time>=tfStepMs(tf);
-            const staleTail=isIntraday&&!isEquityTicker(symbol)&&!isWeekendClosedNow(nowMs)&&
-              (!pTail||nowMs-pTail.time>=Math.max(tfStepMs(tf)*2,120000));
-            const liveHead=heads.get(symbol+':'+tf);
-            if(liveHead&&pTail&&liveHead.time===pTail.time)rows[rows.length-1]=liveHead;
-            if(rows.length&&!badFlat&&!staleTail&&(!cfg.primary||currentPeriod(pTail,tf,nowMs,symbol))){preview=rows;onBatch([...rows])}
-          }).catch(()=>{});
+        // Fetch confirmed history AND fresh live quote in parallel so history + live tick
+        // render at the exact same instant (zero stale preview flash / backward jump).
+        const qNow=quotes.get(symbol);
+        const needLiveTick=Boolean(cfg.primary&&isLiveTail&&(!qNow||Date.now()-qNow.time>4000));
+        const tickReq=needLiveTick?rawCall('ticks',{symbol,since:'0'}).then(res=>{
+          if(res?.phase==='ready'){
+            if(Number.isFinite(res.seq)&&res.seq>seq)seq=res.seq;
+            for(const qt of res.quotes||[]){
+              if(qt?.ticker&&Number.isFinite(qt.bid)&&qt.bid>0)quotes.set(qt.ticker,qt);
+            }
+          }
+        }).catch(()=>{}):Promise.resolve();
+        const [barRows]=await Promise.all([fetchBarSlice(symbol,tf,range||{},headLimit),tickReq]);
+        bars=barRows;
+        // Re-apply freshly fetched live bid to forming tail BEFORE painting the first frame.
+        if(isLiveTail&&bars?.length&&cfg.primary){
+          const liveQ=quotes.get(symbol);
+          const tail=bars.at(-1);
+          if(liveQ?.ticker===symbol&&liveQ.bid>0&&Date.now()-liveQ.time<18000&&currentPeriod(tail,tf,liveQ.time,symbol)){
+            const merged={...tail,high:Math.max(tail.high,liveQ.bid),low:Math.min(tail.low,liveQ.bid),close:liveQ.bid};
+            bars=bars.slice(0,-1).concat([merged]);
+            updateTail(symbol+':'+tf,merged);
+          }
         }
-        try{bars=await request}finally{finished=true}
       }
       if(opts?.signal?.aborted)return bars;
       // Join only on an actual shared timestamp. New broker data wins at the seam.
@@ -1330,11 +1330,11 @@
       const needsSeed=!liveReady.has(key)||!heads.has(key);
       if(!needsSeed){
         const q=quotes.get(symbol);
-        const emitStalled=now-(keyEmitAt.get(key)||0)>4000;
-        if(q&&now-q.time<=8000&&!emitStalled)continue;
+        const emitStalled=now-(keyEmitAt.get(key)||0)>3000;
+        if(q&&now-q.time<=12000&&!emitStalled)continue;
         if(['closed','holiday','pre','post'].includes(marketState(symbol,now)))continue;
-        if(now-(lastBarFallback.get(key)||0)<2000)continue;
-      }else if(now-(subscribedAt.get(key)||0)<350||now-(lastBarFallback.get(key)||0)<1000){
+        if(now-(lastBarFallback.get(key)||0)<1200)continue;
+      }else if(now-(subscribedAt.get(key)||0)<250||now-(lastBarFallback.get(key)||0)<800){
         continue;
       }
       lastBarFallback.set(key,now);
@@ -1356,7 +1356,7 @@
         if(tail&&Number.isFinite(tail.close)&&tail.close>0&&currentPeriod(tail,spec.canonical,Date.now(),symbol)){
           const oldQ=quotes.get(symbol);
           const barStamp=Date.now();
-          if(!oldQ||barStamp-oldQ.time>8000){
+          if(!oldQ||barStamp-oldQ.time>4000){
             quotes.set(symbol,{ticker:symbol,bid:tail.close,ask:tail.close,time:barStamp,seq:oldQ?.seq||seq,fromBar:true});
             if(!document.hidden&&controller?.visible){
               const ref=dailyRefs.get(symbol)?.prevClose;
@@ -1385,7 +1385,7 @@
           const cur=heads.get(key);
           if(cur&&bar.time<cur.time)continue;
           const q=quotes.get(symbol);
-          if(cur&&cur.time===bar.time&&q&&Date.now()-q.time<15000&&currentPeriod(cur,tf,q.time,symbol))continue;
+          if(cur&&cur.time===bar.time&&q&&Date.now()-q.time<8000&&currentPeriod(cur,tf,q.time,symbol))continue;
           if(cur&&bar.time===cur.time&&bar.open===cur.open&&bar.high===cur.high&&bar.low===cur.low&&bar.close===cur.close)continue;
           updateTail(key,bar);
           keyEmitAt.set(key,Date.now());lastEmitAt=Date.now();
@@ -1403,12 +1403,12 @@
       if(document.hidden&&!subs.size)return;
       if(!catalog.size)await list();
       const wanted=new Set([...subs.keys()].map(k=>k.split(':')[0]));
-      for(const ticker of opening.keys())if(wanted.size<12)wanted.add(ticker);
+      for(const ticker of opening.keys())wanted.add(ticker);
       if(!document.hidden&&controller?.visible){
         for(const section of controller.state?.sections||[]){
           for(const item of section.items||[]){
             const key=String(item.symbol).toUpperCase();
-            if(key.startsWith(cfg.prefix)&&catalog.has(key.slice(cfg.prefix.length))&&wanted.size<12)wanted.add(key.slice(cfg.prefix.length));
+            if(key.startsWith(cfg.prefix)&&catalog.has(key.slice(cfg.prefix.length))&&wanted.size<18)wanted.add(key.slice(cfg.prefix.length));
           }
         }
       }
