@@ -1129,6 +1129,97 @@
     });
   }
 
+  // Runtime TradingView session-breaks polish: eliminates Weekly/Daily double lines
+  // (when coords.barInterval === 0 on variableDuration TFs) and boosts opacity to match TV.
+  function installSessionBreaksPatch(chart, r) {
+    if (!r || r.__ncW2SbPatched || typeof r.paintData !== 'function') return;
+    r.__ncW2SbPatched = true;
+    const origPaint = r.paintData.bind(r);
+    let lastSbSig = '';
+    const redrawBreaks = () => {
+      if (!globalThis.__ncSessionBreaks?.isEnabled?.()) return;
+      const plot = r.wrapper?.closest?.('.vela-cell')?.querySelector?.('.nc-session-breaks-canvas');
+      const coords = r.coords;
+      if (!plot || !coords) return;
+      const plotW = Math.max(0, Math.round(coords.width || 0));
+      const plotH = Math.max(0, Math.round(coords.dataHeight || coords.height || r.scene?.orderedPanes?.()?.[0]?.bounds?.height || 0));
+      if (!plotW || !plotH) return;
+      const tfRaw = String(chart.market?.timeframe || '').toUpperCase();
+      const barMs = Number(coords.barInterval || 0);
+      const calcMs = Number(chart.orchestrator?.barIntervalMs?.() || 0);
+      const isDailyOrHigher = barMs >= 86_400_000 || calcMs >= 86_400_000 ||
+        ['D', 'W', 'M', '1D', '1W', '1M'].includes(tfRaw) || /^\d+[DWM]$/i.test(tfRaw);
+      const ctx = plot.getContext?.('2d');
+      if (!ctx) return;
+      if (isDailyOrHigher) {
+        const s = `hi:${plotW}:${plotH}:${tfRaw}:${coords.barCount}`;
+        if (lastSbSig !== s) {
+          lastSbSig = s;
+          ctx.clearRect(0, 0, plot.width, plot.height);
+        }
+        return;
+      }
+      const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+      const isLight = document.documentElement.dataset.theme === 'light' && document.documentElement.dataset.canvasTone !== 'dark';
+      const symbol = String(chart.market?.symbol || '');
+      const vp = coords.getViewport?.() || {};
+      const sig = `w2:${plotW}:${plotH}:${vp.barSpacing}:${vp.rightOffset}:${coords.barCount}:${barMs}:${symbol}:${isLight ? 'l' : 'd'}:${dpr}`;
+      if (lastSbSig === sig) return;
+      lastSbSig = sig;
+      const tw = Math.round(plotW * dpr), th = Math.round(plotH * dpr);
+      if (plot.width !== tw || plot.height !== th) { plot.width = tw; plot.height = th; }
+      plot.style.width = `${plotW}px`;
+      plot.style.height = `${plotH}px`;
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, plotW, plotH);
+      const anchorFn = window.__ncW2Calendar?.computeSessionBarBucket
+        ? (ms) => window.__ncW2Calendar.computeSessionBarBucket(ms, 86_400_000, symbol)
+        : (ms) => Math.floor(ms / 86_400_000) * 86_400_000;
+      const barCount = Number(coords.barCount || 0);
+      if (barCount >= 2 && typeof coords.xToLogical === 'function' && typeof coords.logicalToTime === 'function' && typeof coords.logicalToX === 'function') {
+        const startIdx = Math.max(1, Math.floor(coords.xToLogical(0)) - 1);
+        const endIdx = Math.min(barCount - 1, Math.ceil(coords.xToLogical(plotW)) + 1);
+        ctx.strokeStyle = isLight ? 'rgba(73, 133, 231, 0.72)' : 'rgba(91, 148, 245, 0.74)';
+        ctx.lineWidth = 1;
+        ctx.lineCap = 'butt';
+        ctx.setLineDash([4, 4]);
+        ctx.lineDashOffset = 0;
+        ctx.beginPath();
+        let prevAnchor = anchorFn(coords.logicalToTime(startIdx - 1));
+        let lastDrawnAnchor = prevAnchor;
+        let lastDrawnX = -999;
+        for (let i = startIdx; i <= endIdx; i++) {
+          const curTime = coords.logicalToTime(i);
+          if (!Number.isFinite(curTime)) continue;
+          const curAnchor = anchorFn(curTime);
+          if (curAnchor > prevAnchor && curAnchor !== lastDrawnAnchor) {
+            const rawX = coords.logicalToX(i);
+            if (Number.isFinite(rawX) && rawX >= 0 && rawX <= plotW) {
+              const x = (Math.round(rawX * dpr) + 0.5) / dpr;
+              if (Math.abs(x - lastDrawnX) >= 8) {
+                ctx.moveTo(x, 0);
+                ctx.lineTo(x, plotH);
+                lastDrawnX = x;
+                lastDrawnAnchor = curAnchor;
+              }
+            }
+          }
+          prevAnchor = curAnchor;
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.restore();
+    };
+    r.paintData = (...args) => {
+      const res = origPaint(...args);
+      redrawBreaks();
+      return res;
+    };
+    setTimeout(redrawBreaks, 120);
+  }
+
   function attach(cell, initial) {
     const chart = cell?.chart;
     const r = chart?.renderer?.renderer || chart?.renderer;
@@ -1146,6 +1237,7 @@
     installMinuteStart(chart,r);
     installSafeBackfill(chart);
     installLoadingStatus(chart, r);
+    installSessionBreaksPatch(chart, r);
   }
   function mount() {
     const ws = window.__ncActiveWorkspace;

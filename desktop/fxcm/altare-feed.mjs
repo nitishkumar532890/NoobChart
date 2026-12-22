@@ -57,29 +57,42 @@ export function createFeed(enabled=false) {
  }
  let warming;
  let child, phase='offline', seq=0, id=0, closing=false, failures=0, retry, watchdog, lastClientTickPoll=0, lastSnapSent=0, lastPushTick=0, snapTimer, activeSymbols=new Set();
+ const lastSymSnap=new Map();
  const isWeekendClosed=ms=>{
    const d=new Date(ms),dow=d.getUTCDay(),hr=d.getUTCHours(),min=d.getUTCMinutes();
    return (dow===5&&hr>=22)||dow===6||(dow===0&&(hr<21||(hr===21&&min<55)));
  };
- function maybeSnapQuotes(){
+ function maybeSnapQuotes(urgentSymbols=null){
    if(closing||!child||phase!=='ready'||!watches.size)return;
    const now=Date.now();
    if(isWeekendClosed(now))return;
    const idle=now-lastClientTickPoll>6000;
-   // Poll batched SNAPSHOT quotes whenever any active symbol has not ticked in 1.5s,
-   // regardless of whether another symbol is still pushing ticks.
-   if(now-lastSnapSent<(idle?4000:850))return;
+   const hasUrgent=Array.isArray(urgentSymbols)&&urgentSymbols.length>0;
+   // Poll batched SNAPSHOT quotes immediately for newly watched symbols (coins/pairs with no push tick yet)
+   // and every 850ms for any active symbol stalled >1.5s.
+   if(!hasUrgent&&now-lastSnapSent<(idle?4000:850))return;
    lastSnapSent=now;
-   const src=idle?seeds:activeSymbols.size?[...activeSymbols]:[...watches].slice(-12);
-   const names=src.filter(t=>now-(quotes.get(t)?.time||0)>=1500&&watches.has(t)&&symbols.has(t)).slice(0,12).map(t=>symbols.get(t).name);
-   if(names.length)child.stdin.write('snap '+names.join(' ')+'\n');
+   const src=hasUrgent?urgentSymbols:idle?seeds:activeSymbols.size?[...activeSymbols]:[...watches].slice(-12);
+   const names=src.filter(t=>{
+     if(!watches.has(t)||!symbols.has(t))return false;
+     if(now-(lastSymSnap.get(t)||0)<900)return false;
+     return now-(quotes.get(t)?.time||0)>=1500;
+   }).slice(0,12);
+   if(names.length){
+     for(const t of names)lastSymSnap.set(t,now);
+     child.stdin.write('snap '+names.map(t=>symbols.get(t).name).join(' ')+'\n');
+   }
  }
  const key=s=>s.replaceAll('/','').toUpperCase();
  function watch(ticker) {
    if(!symbols.has(ticker)||phase!=='ready')return;
    if(watches.delete(ticker)){watches.add(ticker);return}
    if(watches.size>=50){
-     const oldest=watches.values().next().value;
+     let oldest=null;
+     for(const cand of watches){
+       if(!activeSymbols.has(cand)){oldest=cand;break;}
+     }
+     if(!oldest)oldest=watches.values().next().value;
      watches.delete(oldest);
      child.stdin.write('unwatch '+symbols.get(oldest).name+'\n');
    }
@@ -93,6 +106,17 @@ export function createFeed(enabled=false) {
    const rows=complete?[...job.rows.values()].filter(b=>!job.to||b.time<=job.to).sort((a,b)=>a.time-b.time):[];
    const safe=job.to>0&&job.to<Date.now()-(job.tf==='M'?32*86400000:steps[job.tf]*60000);
    archive.put(job.ticker+'|'+job.tf,rows,safe?job.to:0);
+   if(job.to===0&&rows.length){
+     const lastBar=rows.at(-1),now=Date.now(),prevQ=quotes.get(job.ticker);
+     if(lastBar&&Number.isFinite(lastBar.close)&&lastBar.close>0&&now-lastBar.time<120_000&&(!prevQ||now-prevQ.time>6_000)){
+       const synth={ticker:job.ticker,time:now,bid:lastBar.close,ask:lastBar.close,seq:++seq,fromBar:true};
+       quotes.set(job.ticker,synth);
+       let ring=liveBySymbol.get(job.ticker);
+       if(!ring){ring=[];liveBySymbol.set(job.ticker,ring);}
+       ring.push(synth);
+       if(ring.length>200)ring.splice(0,ring.length-160);
+     }
+   }
    job.resolve(rows);
  }
  function receive(line) {
@@ -226,8 +250,13 @@ export function createFeed(enabled=false) {
      lastClientTickPoll=Date.now();
      const wanted=new Set(String(p.symbol||'').split(',').slice(0,12).filter(Boolean));
      if(wanted.size)activeSymbols=wanted;
-     for(const t of wanted)watch(t);
-     maybeSnapQuotes();
+     const urgent=[];
+     for(const t of wanted){
+       watch(t);
+       const q=quotes.get(t);
+       if(!q||Date.now()-q.time>=6000)urgent.push(t);
+     }
+     maybeSnapQuotes(urgent.length?urgent:null);
      const since=Number.isFinite(Number(p.since))?Math.max(0,Number(p.since)):0;
      const cutoff=Date.now()-60000;
      const ticks=[];
@@ -292,6 +321,7 @@ const feed=createFeed(true);
 // Shared pre-serialized / pre-gzipped response cache so 1,000 concurrent users
 // polling the same symbol/timeframe share a single serialization & compression pass.
 const respCache=new Map();
+const respInflight=new Map();
 const MAX_RESP_CACHE=160;
 const rateBuckets=new Map();
 function allowClientIp(ip){
@@ -349,14 +379,22 @@ const server=createServer(async(req,res)=>{
        return res.end(hit.body);
      }
    }
-   const payload=await feed.query(args);
-   const body=JSON.stringify(payload);
-   const gz=body.length>1500?gzipSync(body,{level:1}):null;
-   if(canCache&&payload?.phase==='ready'){
-     const toNum=Number(args.to)||0;
-     const ttl=args.op==='symbols'?60_000:(toNum>0&&toNum<now-86400000?300_000:1_200);
-     putRespCache(cacheKey,{body,gz,expires:now+ttl});
+   let job=canCache?respInflight.get(cacheKey):null;
+   if(!job){
+     job=(async()=>{
+       const payload=await feed.query(args);
+       const body=JSON.stringify(payload);
+       const gz=body.length>1500?gzipSync(body,{level:1}):null;
+       if(canCache&&payload?.phase==='ready'){
+         const toNum=Number(args.to)||0;
+         const ttl=args.op==='symbols'?60_000:(toNum>0&&toNum<Date.now()-86400000?300_000:1_200);
+         putRespCache(cacheKey,{body,gz,expires:Date.now()+ttl});
+       }
+       return {body,gz};
+     })().finally(()=>{if(canCache)respInflight.delete(cacheKey);});
+     if(canCache)respInflight.set(cacheKey,job);
    }
+   const {body,gz}=await job;
    if(wantsGzip&&gz){
      res.setHeader('Content-Encoding','gzip');
      return res.end(gz);

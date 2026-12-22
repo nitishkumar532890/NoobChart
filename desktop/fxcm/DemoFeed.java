@@ -65,7 +65,7 @@ public final class DemoFeed {
      long now=System.currentTimeMillis();
      snaps.entrySet().removeIf(en->now-en.getValue()>30000);
      MarketDataRequest sreq=new MarketDataRequest();
-     sreq.setMDEntryTypeSet(MarketDataRequest.MDENTRYTYPESET_BIDASK);
+     sreq.setMDEntryTypeSet(MarketDataRequest.MDENTRYTYPESET_ALL);
      sreq.setSubscriptionRequestType(SubscriptionRequestTypeFactory.SNAPSHOT);
      int added=0;
      for(int i=1;i<p.length&&added<12;i++){

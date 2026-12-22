@@ -161,8 +161,10 @@ export class SessionBreaksController {
     }
 
     const barMs = Number(coords.barInterval || 0);
-    if (barMs >= 86_400_000) {
-      const dailySig = `daily:${plotW}:${plotH}:${barMs}`;
+    const tfRaw = String(cell?.chart?.market?.timeframe || '').toUpperCase();
+    const isDailyOrHigher = barMs >= 86_400_000 || ['D', 'W', 'M', '1D', '1W', '1M'].includes(tfRaw) || (cell?.chart?.orchestrator?.barIntervalMs?.() || 0) >= 86_400_000;
+    if (isDailyOrHigher) {
+      const dailySig = `daily:${plotW}:${plotH}:${barMs}:${tfRaw}`;
       if (entry.lastSig !== dailySig) {
         entry.lastSig = dailySig;
         const ctx = canvas.getContext('2d');
@@ -196,7 +198,7 @@ export class SessionBreaksController {
     if (barCount >= 2 && typeof coords.xToLogical === 'function' && typeof coords.logicalToTime === 'function' && typeof coords.logicalToX === 'function') {
       const startIdx = Math.max(1, Math.floor(coords.xToLogical(0)) - 1);
       const endIdx = Math.min(barCount - 1, Math.ceil(coords.xToLogical(plotW)) + 1);
-      ctx.strokeStyle = isLight ? 'rgba(73, 133, 231, 0.36)' : 'rgba(73, 133, 231, 0.38)';
+      ctx.strokeStyle = isLight ? 'rgba(73, 133, 231, 0.72)' : 'rgba(91, 148, 245, 0.74)';
       ctx.lineWidth = 1;
       ctx.lineCap = 'butt';
       ctx.setLineDash([4, 4]);
@@ -215,7 +217,7 @@ export class SessionBreaksController {
           const rawX = coords.logicalToX(i);
           if (Number.isFinite(rawX) && rawX >= 0 && rawX <= plotW) {
             const x = (Math.round(rawX * dpr) + 0.5) / dpr;
-            if (Math.abs(x - lastDrawnX) >= 3) {
+            if (Math.abs(x - lastDrawnX) >= 8) {
               ctx.moveTo(x, 0);
               ctx.lineTo(x, plotH);
               lastDrawnX = x;

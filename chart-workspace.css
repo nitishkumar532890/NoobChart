@@ -2607,6 +2607,54 @@ html[data-theme="light"] .nc-alert-pill-btn:hover {
   opacity: 1;
   background: rgba(0, 0, 0, 0.12);
 }
+/* TradingView parity: hide alert modify/drag controls until cursor hovers or drags. */
+.nc-alert-line-row .nc-alert-pill {
+  gap: 0;
+  padding: 0 7px;
+  opacity: 0.9;
+}
+.nc-alert-line-row .nc-alert-pill-grip,
+.nc-alert-line-row .nc-alert-pill-btn,
+.nc-alert-line-row .nc-alert-step-btn,
+.nc-drawing-alert-badge .nc-alert-pill-btn {
+  opacity: 0;
+  width: 0;
+  max-width: 0;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  overflow: hidden;
+  pointer-events: none;
+  flex: 0 0 0;
+}
+.nc-alert-line-row:hover .nc-alert-pill,
+.nc-alert-line-row:focus-within .nc-alert-pill,
+.nc-alert-line-row.is-dragging .nc-alert-pill {
+  gap: 4px;
+  padding: 0 6px;
+  opacity: 1;
+}
+.nc-alert-line-row:hover .nc-alert-pill-grip,
+.nc-alert-line-row:focus-within .nc-alert-pill-grip,
+.nc-alert-line-row.is-dragging .nc-alert-pill-grip {
+  opacity: 0.75;
+  width: 10px;
+  max-width: 12px;
+  flex: 0 0 10px;
+  margin-right: 1px;
+}
+.nc-alert-line-row:hover .nc-alert-pill-btn,
+.nc-alert-line-row:focus-within .nc-alert-pill-btn,
+.nc-alert-line-row.is-dragging .nc-alert-pill-btn,
+.nc-drawing-alert-badge:hover .nc-alert-pill-btn,
+.nc-drawing-alert-badge:focus-within .nc-alert-pill-btn {
+  opacity: 0.82;
+  width: 17px;
+  max-width: 20px;
+  flex: 0 0 17px;
+  pointer-events: auto;
+}
 .vela-widget-topbar .vela-widget-symbol {
   display: inline-flex;
   align-items: center;

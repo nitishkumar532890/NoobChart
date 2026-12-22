@@ -22,7 +22,7 @@
   const catalog=new Map(), quotes=new Map(), subs=new Map(), heads=new Map(), delivered=new Map();
   const barMemo=new Map(), noDataMemo=new Map(), lastBarFallback=new Map(), liveReady=new Set(), keyEmitAt=new Map(), subscribedAt=new Map();
   const dailyRefs=new Map(), dailyInflight=new Set();
-  let barFallbackBusy=false, warmTimer=0, warmQueue=[], warmKey='';
+  let barFallbackCount=0, warmTimer=0, warmQueue=[], warmKey='';
   const tfs=['1','2','3','5','15','30','60','120','240','D','W','M'];
   const nativeTfSet=new Set(tfs);
   const customRawMemo=new Map();
@@ -440,7 +440,7 @@
     const q=quotes.get(ticker),now=Date.now();
     const live=phase==='ready'&&q&&Math.abs(now-q.time)<15000;
     // The hosted chart treats all BTC pairs as 24/7. FXCM trades crypto CFDs in sessions.
-    const closed=enabled&&!live&&['closed','holiday'].includes(marketState(ticker,now));
+    const closed=enabled&&!live&&['closed','holiday','pre','post'].includes(marketState(ticker,now));
     const state=!enabled?'':phase!=='ready'?'Feed offline':closed?'Market Closed':q&&now-q.time>60000?'Delayed quote — live ticks stalled':'';
     if(!state||(closed&&icon.dataset.status==='closed')){
       if(alt){alt.remove();icon.style.removeProperty('display')}
@@ -782,6 +782,7 @@
   }
   function pumpWarmQueue(){
     if(document.hidden||isAnyCellReplaying()||failStreak>0||!warmQueue.length)return;
+    if(inflightBars.size>0){warmTimer=setTimeout(pumpWarmQueue,300);return;}
     for(const k of subs.keys()){if(!liveReady.has(k)||!heads.has(k)){warmTimer=setTimeout(pumpWarmQueue,1200);return;}}
     const item=warmQueue.shift();
     if(!item||item.key!==warmKey||barMemo.has(item.symbol+':'+item.tf+':0')){
@@ -1037,9 +1038,9 @@
       if(!spec.native)return fetchCustomBars(symbol,spec,range||{},target,onBatch,opts?.signal);
       const tf=spec.canonical;
       const isLiveTail=range?.from==null&&range?.to==null&&range?.anchor!=='from';
-      // Fetch up to 1200 bars on the first live/Replay request so historyReader's
-      // depth=2400 download is never thrown away at 300 bars (eliminates blank left half).
-      const headLimit=range?.anchor==='from'?target:Math.min(target,cfg.primary?1200:300);
+      // Paint the first 300 bars immediately (~1 fast FXCM page) and stream deeper
+      // history (up to 1200+) seamlessly in the background so switching feels instant.
+      const headLimit=range?.anchor==='from'?target:Math.min(target,300);
       const memoKey=symbol+':'+tf+':0';
       let bars=null, preview=null;
       if(isLiveTail){
@@ -1139,9 +1140,10 @@
     }
   };
   function maybePollStalledBars(){
-    if(barFallbackBusy||phase!=='ready'||!subs.size||isAnyCellReplaying())return;
+    if(barFallbackCount>=2||phase!=='ready'||!subs.size||isAnyCellReplaying())return;
     const now=Date.now();
     for(const [key,set] of subs){
+      if(barFallbackCount>=2)break;
       if(!set.size)continue;
       const [symbol,tf]=key.split(':');
       if(!catalog.has(symbol))continue;
@@ -1149,18 +1151,18 @@
       const needsSeed=!liveReady.has(key)||!heads.has(key);
       if(!needsSeed){
         const q=quotes.get(symbol);
-        const emitStalled=now-(keyEmitAt.get(key)||0)>12000;
-        if(q&&now-q.time<=12000&&!emitStalled)continue;
-        if(['closed','holiday'].includes(marketState(symbol,now)))continue;
-        if(now-(lastBarFallback.get(key)||0)<12000)continue;
-      }else if(now-(subscribedAt.get(key)||0)<1500||now-(lastBarFallback.get(key)||0)<1500){
+        const emitStalled=now-(keyEmitAt.get(key)||0)>4000;
+        if(q&&now-q.time<=8000&&!emitStalled)continue;
+        if(['closed','holiday','pre','post'].includes(marketState(symbol,now)))continue;
+        if(now-(lastBarFallback.get(key)||0)<2000)continue;
+      }else if(now-(subscribedAt.get(key)||0)<350||now-(lastBarFallback.get(key)||0)<1000){
         continue;
       }
       lastBarFallback.set(key,now);
-      barFallbackBusy=true;
+      barFallbackCount++;
       const startedSet=set,startedSeq=delivered.get(key);
       const spec=parseTf(tf,symbol);
-      if(!spec){barFallbackBusy=false;continue;}
+      if(!spec){barFallbackCount=Math.max(0,barFallbackCount-1);continue;}
       const reqTf=spec.native?tf:spec.baseTf;
       const reqLim=spec.native?'3':String(Math.min(1500,Math.max(60,spec.ratio+10)));
       void call('bars',{symbol,tf:reqTf,to:'0',limit:reqLim}).then(res=>{
@@ -1170,16 +1172,31 @@
         if(!rows.length)return;
         const active=subs.get(key);
         if(!active?.size)return;
+        const tail=rows.at(-1);
+        // Keep Watchlist price & status fresh for coins/pairs whose BBO push stream stalls on FXCM Demo.
+        if(tail&&Number.isFinite(tail.close)&&tail.close>0&&currentPeriod(tail,spec.canonical,Date.now(),symbol)){
+          const oldQ=quotes.get(symbol);
+          const barStamp=Date.now();
+          if(!oldQ||barStamp-oldQ.time>8000){
+            quotes.set(symbol,{ticker:symbol,bid:tail.close,ask:tail.close,time:barStamp,seq:oldQ?.seq||seq,fromBar:true});
+            if(!document.hidden&&controller?.visible){
+              const ref=dailyRefs.get(symbol)?.prevClose;
+              const pct=ref>0?((tail.close-ref)/ref)*100:null;
+              controller._mergeQuotePrice?.(cfg.prefix+symbol,tail.close,pct,ref||null);
+              controller.scheduleStreamEmit?.();
+            }
+          }
+        }
         if(!liveReady.has(key)||!heads.has(key)){
-          updateTail(key,rows.at(-1));
+          updateTail(key,tail);
           liveReady.add(key);
-          for(const fn of active)try{fn({...rows.at(-1)})}catch{}
+          for(const fn of active)try{fn({...tail})}catch{}
           keyEmitAt.set(key,Date.now());lastEmitAt=Date.now();
           return;
         }
         const prev=heads.get(key);
         const start=prev?rows.findIndex(b=>b.time>=prev.time):rows.length-1;
-        const updates=start>=0?rows.slice(start):[rows.at(-1)];
+        const updates=start>=0?rows.slice(start):[tail];
         for(const bar of updates){
           const cur=heads.get(key);
           if(cur&&bar.time<cur.time)continue;
@@ -1188,8 +1205,7 @@
           keyEmitAt.set(key,Date.now());lastEmitAt=Date.now();
           for(const fn of active)try{fn({...bar})}catch{}
         }
-      }).catch(()=>{}).finally(()=>{barFallbackBusy=false});
-      break;
+      }).catch(()=>{}).finally(()=>{barFallbackCount=Math.max(0,barFallbackCount-1)});
     }
   }
   function schedule(ms){clearTimeout(timer);timer=setTimeout(poll,ms)}

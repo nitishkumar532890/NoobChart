@@ -367,3 +367,60 @@ test('reverse rectangle zoom and click zoom restore nested viewport history per 
   api.zoomBack(chart);
   assert.equal(view.barSpacing,20);
 });
+
+test('TradingView position axis highlights draw TP green, Entry slate, SL red chips and blue time chips', () => {
+  const { api } = loadTvTools();
+  const rects = [];
+  const texts = [];
+  const ctx = {
+    font: '', fillStyle: '', strokeStyle: '', lineWidth: 1, textAlign: '', textBaseline: '',
+    save() {}, restore() {}, setTransform() {}, beginPath() {}, moveTo() {}, lineTo() {},
+    quadraticCurveTo() {}, arcTo() {}, closePath() {},
+    fill() { rects.push(this.fillStyle); },
+    measureText(s) { return { width: s.length * 6 }; },
+    fillText(s, x, y) { texts.push({ s, x, y, color: this.fillStyle }); },
+  };
+  const d = {
+    id: 'pos-1', type: 'position', visible: true, paneId: 'price', direction: 'long',
+    selected: true,
+    prices: () => ({ entry: 3593.32, target: 3600.33, stop: 3591.31 }),
+    layout: () => ({ x1: 120, x2: 320, ey: 200, ty: 100, sy: 260 }),
+    resolved: () => [{ time: Date.UTC(2026, 11, 22, 14, 11) }, { time: Date.UTC(2026, 11, 22, 14, 37) }],
+  };
+  const r = {
+    rightAxisW: 72,
+    scene: { panes: new Map([['price', { bounds: { top: 0, height: 400 } }]]) },
+    userDrawings: {
+      drawings: [d],
+      selectedIds: new Set(['pos-1']),
+      hoveredId: null,
+      deps: { projector: () => ({ width: 800, height: 400 }) },
+    },
+  };
+  const chart = { market: { symbol: 'FXCM:XAUUSD', timeframe: '1' }, symbolFacts: () => ({ mintick: 0.01 }) };
+  api.paintPositionAxisHighlights(ctx, chart, r, { width: 800, dataHeight: 400, height: 400, dpr: 2 }, {});
+  assert.ok(rects.includes('#089981'));
+  assert.ok(rects.includes('#5d606b'));
+  assert.ok(rects.includes('#f23645'));
+  assert.ok(rects.includes('#2962ff'));
+  assert.ok(texts.some(t => t.s.replaceAll(',', '') === '3600.33'));
+  assert.ok(texts.some(t => t.s.replaceAll(',', '') === '3593.32'));
+  assert.ok(texts.some(t => t.s.replaceAll(',', '') === '3591.31'));
+  assert.ok(texts.some(t => t.s.includes('14:11')));
+});
+
+test('alert hover CSS hides modify buttons at rest and reveals on hover, session-breaks fixes 1W & opacity, and fxcm uses fast coin fallback', () => {
+  const tools = readFileSync(new URL('../macos/tv-tools.js', import.meta.url), 'utf8');
+  const sb = readFileSync(new URL('../../chart/session-breaks.js', import.meta.url), 'utf8');
+  const rt = readFileSync(new URL('../macos/chart-runtime.js', import.meta.url), 'utf8');
+  const fx = readFileSync(new URL('../macos/fxcm-provider.js', import.meta.url), 'utf8');
+  assert.match(tools, /\.nc-alert-line-row \.nc-alert-pill-btn/);
+  assert.match(tools, /\.nc-alert-line-row:hover \.nc-alert-pill-btn/);
+  assert.match(sb, /'1W'/);
+  assert.match(sb, /0\.72/);
+  assert.match(sb, /Math\.abs\(x - lastDrawnX\) >= 8/);
+  assert.match(rt, /installSessionBreaksPatch/);
+  assert.match(fx, /barFallbackCount>=2/);
+  assert.match(fx, /'pre','post'/);
+  assert.match(fx, /const headLimit=range\?\.anchor==='from'\?target:Math\.min\(target,300\);/);
+});

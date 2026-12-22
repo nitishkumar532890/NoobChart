@@ -725,6 +725,33 @@
       .nc-w2-fav-btn:hover{background:rgba(148,163,184,.18)}
       .nc-w2-fav-btn.is-active{background:#2962ff;color:#ffffff}
       .nc-w2-fav-btn svg{width:17px;height:17px}
+      /* TradingView parity: hide alert modify/drag buttons until cursor hovers or drags the alert. */
+      .nc-alert-line-row .nc-alert-pill{gap:0;padding:0 7px;transition:padding .12s ease,gap .12s ease,box-shadow .12s ease,opacity .12s ease;opacity:.9}
+      .nc-alert-line-row .nc-alert-pill-grip,
+      .nc-alert-line-row .nc-alert-pill-btn,
+      .nc-alert-line-row .nc-alert-step-btn,
+      .nc-drawing-alert-badge .nc-alert-pill-btn{
+        opacity:0!important;width:0!important;max-width:0!important;min-width:0!important;
+        padding:0!important;margin:0!important;border:0!important;overflow:hidden!important;
+        pointer-events:none!important;flex:0 0 0!important;transition:opacity .12s ease,width .12s ease,max-width .12s ease
+      }
+      .nc-alert-line-row:hover .nc-alert-pill,
+      .nc-alert-line-row:focus-within .nc-alert-pill,
+      .nc-alert-line-row.is-dragging .nc-alert-pill{gap:4px;padding:0 6px;opacity:1}
+      .nc-alert-line-row:hover .nc-alert-pill-grip,
+      .nc-alert-line-row:focus-within .nc-alert-pill-grip,
+      .nc-alert-line-row.is-dragging .nc-alert-pill-grip{opacity:.75!important;width:10px!important;max-width:12px!important;flex:0 0 10px!important;margin-right:1px!important}
+      .nc-alert-line-row:hover .nc-alert-pill-btn,
+      .nc-alert-line-row:focus-within .nc-alert-pill-btn,
+      .nc-alert-line-row.is-dragging .nc-alert-pill-btn,
+      .nc-drawing-alert-badge:hover .nc-alert-pill-btn,
+      .nc-drawing-alert-badge:focus-within .nc-alert-pill-btn{
+        opacity:.82!important;width:17px!important;max-width:20px!important;flex:0 0 17px!important;pointer-events:auto!important
+      }
+      .nc-alert-line-row:hover .nc-alert-pill-btn:hover,
+      .nc-drawing-alert-badge:hover .nc-alert-pill-btn:hover{opacity:1!important}
+      .nc-drawing-alert-badge{gap:4px;padding:0 7px 0 6px;opacity:.9}
+      .nc-drawing-alert-badge:hover,.nc-drawing-alert-badge:focus-within{opacity:1}
     `;
     document.head.appendChild(st);
   }
@@ -1182,12 +1209,181 @@
     };
   }
 
+  // TradingView price-axis (TP green / Entry slate / SL red) & time-axis (blue) highlight chips
+  // drawn directly onto the Retina chrome canvas when a position drawing is hovered, selected, dragged, or placed.
+  function formatAxisTimeChip(ms, tf) {
+    if (!Number.isFinite(ms)) return '';
+    try {
+      const d = new Date(ms);
+      const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+      const mons = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      const datePart = `${days[d.getUTCDay()]} ${String(d.getUTCDate()).padStart(2, '0')} ${mons[d.getUTCMonth()]} '${String(d.getUTCFullYear()).slice(-2)}`;
+      if (['D', 'W', 'M', '1D', '1W', '1M'].includes(String(tf || '').toUpperCase())) return datePart;
+      return `${datePart} ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+    } catch { return ''; }
+  }
+
+  function findActivePositions(ud) {
+    if (!ud) return [];
+    const st = ud.interaction?.state;
+    const list = [];
+    const seen = new Set();
+    const consider = d => {
+      if (!d || d.type !== 'position' || d.visible === false || seen.has(d)) return;
+      const isSelected = Boolean(
+        ud.selectedIds?.has?.(d.id) ||
+        (Array.isArray(ud.selectedIds) && ud.selectedIds.includes(d.id)) ||
+        d.selected
+      );
+      const isHovered = d.id != null && ud.hoveredId === d.id;
+      const isDraggingThis = Boolean(
+        (d.id != null && ud.interaction?.activeDragId?.() === d.id) ||
+        ((st?.kind === 'pressed' || st?.kind === 'handle' || st?.kind === 'dragging') &&
+          (st?.id === d.id || st?.drawing?.id === d.id || st?.drawing === d))
+      );
+      const isPlacingThis = Boolean(
+        d === ud.externalGhost ||
+        st?.draft === d ||
+        (ud.interaction?.isPlacing?.() && (!d.id || (Array.isArray(ud.drawings) && !ud.drawings.includes(d))))
+      );
+      if (isSelected || isHovered || isDraggingThis || isPlacingThis) {
+        seen.add(d);
+        list.push(d);
+      }
+    };
+    if (Array.isArray(ud.drawings)) {
+      for (const d of ud.drawings) consider(d);
+    }
+    if (ud.externalGhost) consider(ud.externalGhost);
+    if (st?.draft) consider(st.draft);
+    return list;
+  }
+
+  function paintPositionAxisHighlights(ctx, chart, r, coords, theme) {
+    const ud = r?.userDrawings;
+    if (!ctx || !ud || !coords?.width) return;
+    const active = findActivePositions(ud);
+    if (!active.length) return;
+    const d = active[active.length - 1];
+    const proj = ud.deps?.projector?.();
+    if (!proj) return;
+    const layout = typeof d.layout === 'function' ? d.layout(proj) : null;
+    const mintick = chart?.symbolFacts?.()?.mintick;
+    const m = computePositionMetrics(d, mintick);
+    if (!layout || !m) return;
+
+    const dpr = coords.dpr || (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1;
+    const snap = v => Math.round(v * dpr) / dpr;
+    const fontFamily = theme?.fontFamily || "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, sans-serif";
+    const plotW = Math.round(coords.width);
+    const axisW = Math.max(48, Math.round(r.rightAxisW || 68));
+    const pane = r.scene?.panes?.get?.(d.paneId || 'price') || r.scene?.panes?.get?.('price');
+    const paneTop = pane?.bounds?.top ?? 0;
+    const paneH = pane?.bounds?.height ?? coords.dataHeight ?? coords.height ?? 0;
+    const timeAxisY = Number.isFinite(coords.dataHeight) ? coords.dataHeight : (Number.isFinite(coords.height) ? coords.height : paneTop + paneH);
+    const profitBase = d.profitColor && !/^#?(26a69a|2bb693|10b981|0ecb81)$/i.test(d.profitColor) ? d.profitColor : TV_GREEN;
+    const lossBase = d.lossColor && !/^#?(ef5350|e11d48|dc2626|f6465d)$/i.test(d.lossColor) ? d.lossColor : TV_RED;
+
+    const chipH = 18;
+    const minY = paneTop + chipH / 2 + 1;
+    const maxY = paneTop + Math.max(chipH, paneH) - chipH / 2 - 1;
+    const clampAxisY = y => Math.max(minY, Math.min(maxY, y));
+    // Keep Entry chip anchored cleanly; nudge TP / SL outward slightly if colliding (< 18px apart).
+    let ey = clampAxisY(layout.ey);
+    let ty = clampAxisY(layout.ty);
+    let sy = clampAxisY(layout.sy);
+    if (Math.abs(ty - ey) < chipH) ty = clampAxisY(ty <= ey ? ey - chipH : ey + chipH);
+    if (Math.abs(sy - ey) < chipH) sy = clampAxisY(sy >= ey ? ey + chipH : ey - chipH);
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.font = `600 11px ${fontFamily}`;
+    ctx.textBaseline = 'middle';
+
+    // Right price-axis chips: TP (green), Entry (slate), SL (red).
+    const chips = [
+      { y: ty, text: fmtNum(m.target, m.dec), bg: profitBase },
+      { y: ey, text: fmtNum(m.entry, m.dec), bg: '#5d606b' },
+      { y: sy, text: fmtNum(m.stop, m.dec), bg: lossBase },
+    ];
+    for (const ch of chips) {
+      if (!Number.isFinite(ch.y)) continue;
+      const bw = Math.max(axisW - 2, Math.ceil(ctx.measureText(ch.text).width) + 10);
+      const bx = snap(plotW);
+      const by = snap(ch.y - chipH / 2);
+      ctx.fillStyle = ch.bg;
+      roundRectPath(ctx, bx, by, Math.min(axisW, bw), chipH, 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'left';
+      ctx.fillText(ch.text, snap(bx + 6), snap(by + chipH / 2 + 0.5));
+    }
+
+    // Bottom time-axis highlight chips (TradingView #2962ff blue).
+    const anchors = typeof d.resolved === 'function' ? d.resolved() : null;
+    if (Array.isArray(anchors) && anchors.length >= 2) {
+      const t1 = Math.min(anchors[0].time, anchors[1].time);
+      const t2 = Math.max(anchors[0].time, anchors[1].time);
+      const x1 = Math.min(layout.x1, layout.x2);
+      const x2 = Math.max(layout.x1, layout.x2);
+      const tf = chart?.market?.timeframe;
+      const drawTimeChip = (ms, centerX) => {
+        if (!Number.isFinite(centerX) || centerX < -20 || centerX > plotW + 20) return;
+        const txt = formatAxisTimeChip(ms, tf);
+        if (!txt) return;
+        const tw = Math.ceil(ctx.measureText(txt).width) + 14;
+        const bx = snap(Math.max(2, Math.min(plotW - tw - 2, centerX - tw / 2)));
+        const by = snap(timeAxisY + 2);
+        ctx.fillStyle = '#2962ff';
+        roundRectPath(ctx, bx, by, tw, 18, 3);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.fillText(txt, snap(bx + tw / 2), snap(by + 9.5));
+      };
+      drawTimeChip(t1, x1);
+      if (Math.abs(x2 - x1) >= 120) drawTimeChip(t2, x2);
+    }
+    ctx.restore();
+  }
+
+  function installPositionAxisHook(chart, r) {
+    if (!r?.chrome?.render || r.chrome.__ncW2PosAxisHooked) return;
+    r.chrome.__ncW2PosAxisHooked = true;
+    const origChromeRender = r.chrome.render.bind(r.chrome);
+    r.chrome.render = (scene, coords, theme, surface, ...rest) => {
+      const out = origChromeRender(scene, coords, theme, surface, ...rest);
+      try { paintPositionAxisHighlights(r.chrome.ctx, chart, r, coords, theme); } catch {}
+      return out;
+    };
+    const ud = r.userDrawings;
+    if (ud && typeof ud.render === 'function' && !ud.__ncW2PosAxisUdHooked) {
+      ud.__ncW2PosAxisUdHooked = true;
+      const origUdRender = ud.render.bind(ud);
+      let lastSig = '';
+      ud.render = (...args) => {
+        const out = origUdRender(...args);
+        const active = findActivePositions(ud);
+        const d = active[active.length - 1];
+        const sig = d
+          ? `${d.id || 'draft'}|${(typeof d.prices === 'function' ? JSON.stringify(d.prices()) : '')}|${d.anchors?.[0]?.time || 0}|${d.anchors?.[1]?.time || 0}`
+          : '';
+        if (sig !== lastSig) {
+          lastSig = sig;
+          r.scheduler?.invalidate?.(2);
+        }
+        return out;
+      };
+    }
+  }
+
   function attachChart(chart) {
     if (!chart || wrappedCharts.has(chart)) return;
     wrappedCharts.add(chart);
     const r = chart.renderer?.renderer || chart.renderer;
     const ud = r?.userDrawings;
     installPositions(ud, chart);
+    installPositionAxisHook(chart, r);
     if (ud?.painter && !wrappedPainters.has(ud.painter)) {
       wrappedPainters.add(ud.painter);
       const paintHandles = ud.painter.paintHandles;
@@ -1378,6 +1574,8 @@
     organizeToolbarDefinition,
     computePositionMetrics,
     tvPaintPosition,
+    paintPositionAxisHighlights,
+    formatAxisTimeChip,
     applyDirectionToDrawing,
     applyFrvpActivityVolume,
     ensureFrvpPatch,
