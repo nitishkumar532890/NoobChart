@@ -1,4 +1,5 @@
 import {historyRanges} from './ranges.mjs';
+import {isLiveTailStale} from './canonical-bars.mjs';
 
 // Fetch full-price snapshots on the live path. For scrolling, serve exact
 // countBack slices from the larger broker pages already downloaded.
@@ -46,8 +47,9 @@ export function historyReader(remote,{now=Date.now,store}={}){
     if(closed||res?.phase!=='ready'||!res.bars?.length)return res;
     const rows=res.bars;
     if(to&&rows.at(-1).time>to)return res;
-    ranges.put(k,rows,historical?to:0);
-    if(!to&&rows.length){
+    const staleLive=!to&&isLiveTailStale(rows,p.tf,now(),p.symbol);
+    if(!staleLive)ranges.put(k,rows,historical?to:0);
+    if(!to&&!staleLive&&rows.length){
       latest.delete(k);
       latest.set(k,{bar:rows.at(-1),at:now()});
       if(latest.size>64)latest.delete(latest.keys().next().value);
@@ -56,8 +58,9 @@ export function historyReader(remote,{now=Date.now,store}={}){
       const end=historical?to:rows.at(-1).time-1;
       const stash=ranges.read(k,end,5400);
       // Keep the newest confirmed window for instant chart restore. Never
-      // refresh the expiry of old data by writing merged ranges back.
-      if(!to&&!small&&rows.length>=100){
+      // refresh the expiry of old data by writing merged ranges back, and
+      // never persist a truncated stale live tail (e.g. FXCM USOIL Dec 18 stub).
+      if(!to&&!small&&!staleLive&&rows.length>=100){
         store?.save(k,{end,rows:rows.slice(0,-1),at:now()});
         if(rows.length>2100)deepAt.set(k,now());
       }

@@ -1,0 +1,264 @@
+// Shared, host-agnostic FXCM bar canonicalizer & stale-tail self-healer.
+// Used identically across mac-engine / fxcm-feed / history-store / any future VPS host
+// (Altare, Azure, Hetzner, Railway, Fly, local Mac) so moving hosts never reintroduces
+// corrupted FXCM Demo candles, flat echo stubs (e.g. USOIL 81.850), or truncated tails.
+
+export const TF_MINUTES = Object.freeze({
+  '1': 1, '2': 2, '3': 3, '5': 5, '15': 15, '30': 30,
+  '60': 60, '120': 120, '240': 240,
+  D: 1440, W: 10080, M: 43200,
+});
+
+export const LOWER_HEAL_TF = Object.freeze({
+  '2': '1',
+  '3': '1',
+  '5': '1',
+  '15': '5',
+  '30': '15',
+  '60': '15',
+  '120': '60',
+  '240': '60',
+});
+
+// Ordered fallback chain so even if the immediate lower TF is transiently stale
+// (e.g. both USOIL 60m/30m AND 15m stuck at Fri Dec 18), healing cascades cleanly to 5m/1m.
+export const LOWER_HEAL_CHAIN = Object.freeze({
+  '2': Object.freeze(['1']),
+  '3': Object.freeze(['1']),
+  '5': Object.freeze(['1']),
+  '15': Object.freeze(['5', '1']),
+  '30': Object.freeze(['15', '5', '1']),
+  '60': Object.freeze(['15', '5', '1']),
+  '120': Object.freeze(['60', '15', '5']),
+  '240': Object.freeze(['60', '15', '5']),
+});
+
+export function isEquitySymbol(symbol = '') {
+  return /\.(US|EXT|DE|FR|UK|AU|HK|IT|ES|NL|CH|CA)$/i.test(String(symbol || ''));
+}
+
+export function tfStepMs(tf) {
+  const mins = TF_MINUTES[String(tf || '15')] || Number(tf) || 15;
+  return mins * 60_000;
+}
+
+export function isCryptoSymbol(symbol = '') {
+  return /^(BTC|ETH|LTC|SOL|XRP|BCH|ADA|DOT|LINK|AVAX|DOGE|BNB|UNI|XLM|MATIC)/i.test(String(symbol || ''));
+}
+
+export function isFlatZeroVolBar(b) {
+  return Boolean(
+    b &&
+    Number(b.volume || 0) === 0 &&
+    Number.isFinite(b.open) &&
+    Number.isFinite(b.high) &&
+    Number.isFinite(b.low) &&
+    Number.isFinite(b.close) &&
+    b.high === b.low &&
+    b.open === b.close &&
+    b.open === b.high
+  );
+}
+
+export function isPhantomWeekendStub(b) {
+  if (!isFlatZeroVolBar(b) || !Number.isFinite(b.time)) return false;
+  const d = new Date(b.time);
+  const dow = d.getUTCDay();
+  const hr = d.getUTCHours();
+  const min = d.getUTCMinutes();
+  return (dow === 5 && hr >= 22) || dow === 6 || (dow === 0 && (hr < 21 || (hr === 21 && min < 55)));
+}
+
+export function isWeekendClosedUtc(ms = Date.now()) {
+  const d = new Date(ms);
+  const dow = d.getUTCDay();
+  const hr = d.getUTCHours();
+  const min = d.getUTCMinutes();
+  return (dow === 5 && hr >= 22) || dow === 6 || (dow === 0 && (hr < 21 || (hr === 21 && min < 55)));
+}
+
+export function isCorruptedBar(b, tf = '', symbol = '', prev = null) {
+  if (!b || !Number.isFinite(b.time) || !Number.isFinite(b.open) || !Number.isFinite(b.high) || !Number.isFinite(b.low) || !Number.isFinite(b.close)) {
+    return false;
+  }
+  if (Number(b.volume || 0) > 0) return false;
+  const tfStr = String(tf || '');
+  const isIntraday = !['D', 'W', 'M'].includes(tfStr);
+  const isCrypto = isCryptoSymbol(symbol);
+  const dow = new Date(b.time).getUTCDay();
+  if (isIntraday && dow === 6) {
+    const rngPct = b.high > 0 ? (b.high - b.low) / b.high : 0;
+    if (!isCrypto || rngPct > 0.10) return true;
+  }
+  if (prev && Number.isFinite(prev.close) && prev.close > 0) {
+    const openJump = Math.abs(b.open - prev.close) / prev.close;
+    const closeSnap = Math.abs(b.close - prev.close) / prev.close;
+    if (tfStr !== 'M' && (b.open === b.low || b.open === b.high) && openJump > 0.25 && closeSnap < 0.05) return true;
+    if (isIntraday && (b.open === b.low || b.open === b.high) && openJump > 0.20 && closeSnap < 0.03) return true;
+    if (tfStr !== 'M' && isFlatZeroVolBar(b) && Math.abs(b.close - prev.close) / prev.close > 0.20) return true;
+  }
+  return false;
+}
+
+export function medianClose(rows) {
+  const vals = (Array.isArray(rows) ? rows : []).map((b) => b?.close).filter((v) => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
+  if (!vals.length) return 0;
+  return vals[vals.length >> 1];
+}
+
+export function stripOutlierStubsAgainstRef(bars, refClose) {
+  if (!Array.isArray(bars) || !bars.length || !(refClose > 0)) return bars;
+  return bars.filter((b) => !(isFlatZeroVolBar(b) && Math.abs(b.close - refClose) / refClose > 0.20));
+}
+
+export function canonicalizeBars(rows, tf = '', symbol = '', { now = Date.now(), refPrice = 0, stripStaleFlatTail = true } = {}) {
+  if (!Array.isArray(rows) || !rows.length) return [];
+  const tfStr = String(tf || '');
+  const isIntraday = !['D', 'W', 'M'].includes(tfStr);
+  const step = tfStepMs(tfStr);
+  const byTime = new Map();
+  for (const row of rows) {
+    if (!row || !Number.isFinite(row.time)) continue;
+    if (Number.isFinite(row.open) && Number.isFinite(row.close)) {
+      const ocMax = Math.max(row.open, row.close);
+      const ocMin = Math.min(row.open, row.close);
+      const high = Number.isFinite(row.high) ? Math.max(row.high, ocMax) : ocMax;
+      const low = Number.isFinite(row.low) ? Math.min(row.low, ocMin) : ocMin;
+      byTime.set(row.time, high === row.high && low === row.low ? row : { ...row, high, low });
+    } else {
+      byTime.set(row.time, row);
+    }
+  }
+  const sorted = [...byTime.values()].sort((a, b) => a.time - b.time);
+  const out = [];
+  const poisonedCloses = new Set();
+  for (const b of sorted) {
+    if (isCorruptedBar(b, tfStr, symbol, out.at(-1) || null)) {
+      if (Number.isFinite(b.close)) poisonedCloses.add(b.close);
+      continue;
+    }
+    // Strip flat zero-volume echo stubs that inherit a just-dropped corrupted spike close
+    // (e.g. FXCM USOIL 30m: Sat 45.98->81.85 dropped, leaving Mon 23:00 flat 81.85 echo!).
+    if (isIntraday && isFlatZeroVolBar(b) && poisonedCloses.has(b.close)) {
+      continue;
+    }
+    out.push(b);
+  }
+  while (out.length > 0 && isPhantomWeekendStub(out[out.length - 1])) {
+    out.pop();
+  }
+  if (stripStaleFlatTail && isIntraday && !isEquitySymbol(symbol) && out.length > 1 && !isWeekendClosedUtc(now)) {
+    while (out.length > 1 && isFlatZeroVolBar(out[out.length - 1]) && now - out[out.length - 1].time >= step * 2) {
+      out.pop();
+    }
+  }
+  if (refPrice > 0 && out.length <= 2) {
+    return stripOutlierStubsAgainstRef(out, refPrice);
+  }
+  return out;
+}
+
+export function isLiveTailStale(bars, tf, now = Date.now(), symbol = '') {
+  if (!Array.isArray(bars) || !bars.length) return false;
+  const tfStr = String(tf || '');
+  if (!Object.hasOwn(TF_MINUTES, tfStr) || ['D', 'W', 'M'].includes(tfStr)) return false;
+  // Equities trade regular hours only; never synthesize overnight equity candles.
+  if (isEquitySymbol(symbol)) return false;
+  if (isWeekendClosedUtc(now)) return false;
+  const last = bars[bars.length - 1];
+  if (!last || !Number.isFinite(last.time)) return true;
+  const step = tfStepMs(tfStr);
+  return (now - last.time) >= Math.max(step * 2, 120_000);
+}
+
+export function aggregateBarsIntoTf(lowerBars, targetTf) {
+  if (!Array.isArray(lowerBars) || !lowerBars.length) return [];
+  const step = tfStepMs(targetTf);
+  if (!(step > 0)) return [];
+  const buckets = new Map();
+  for (const b of lowerBars) {
+    if (!b || !Number.isFinite(b.time) || !Number.isFinite(b.open) || !Number.isFinite(b.close)) continue;
+    const key = Math.floor(b.time / step) * step;
+    const cur = buckets.get(key);
+    if (!cur) {
+      buckets.set(key, {
+        time: key,
+        open: b.open,
+        high: Number.isFinite(b.high) ? Math.max(b.high, b.open, b.close) : Math.max(b.open, b.close),
+        low: Number.isFinite(b.low) ? Math.min(b.low, b.open, b.close) : Math.min(b.open, b.close),
+        close: b.close,
+        volume: Number(b.volume || 0),
+      });
+    } else {
+      cur.high = Math.max(cur.high, b.high, b.open, b.close);
+      cur.low = Math.min(cur.low, b.low, b.open, b.close);
+      cur.close = b.close;
+      cur.volume += Number(b.volume || 0);
+    }
+  }
+  return [...buckets.values()].sort((a, b) => a.time - b.time);
+}
+
+// Host-agnostic cascading self-heal: when FXCM serves a stale higher intraday series
+// (e.g. USOIL 30m/60m stuck at Dec 18 21:30 — even if 15m is transiently stale too),
+// walk LOWER_HEAL_CHAIN (e.g. 15m -> 5m -> 1m) and merge exact aggregated candles
+// BEFORE painting the first frame.
+export async function healStaleLiveTail(bars, tf, symbol, fetchLower, { now = Date.now(), limit = 300 } = {}) {
+  const tfStr = String(tf || '');
+  if (!isLiveTailStale(bars, tfStr, now, symbol) || typeof fetchLower !== 'function') {
+    return bars;
+  }
+  const chain = LOWER_HEAL_CHAIN[tfStr];
+  if (!chain || !chain.length) return bars;
+  let cur = bars;
+  let changed = false;
+  for (const helperTf of chain) {
+    if (!isLiveTailStale(cur, tfStr, now, symbol)) break;
+    const lastKnownTime = cur.at(-1)?.time || 0;
+    try {
+      // Keep helper fetches strictly at limit=300 so they share the exact
+      // recentCharts cache key [symbol, helperTf, 0] and never trigger multi-page
+      // upstream bursts (which caused Altare's concurrency cliff and 45s stalls).
+      const lowerRaw = await fetchLower(helperTf, 300);
+      const lower = canonicalizeBars(lowerRaw, helperTf, symbol, { now });
+      if (!lower.length) continue;
+      const agg = aggregateBarsIntoTf(lower, tfStr);
+      if (!agg.length) continue;
+      const lastAgg = agg[agg.length - 1];
+      // Only apply synthesized candles when the lower TF is genuinely fresher than cur!
+      if (lastAgg.time <= lastKnownTime) continue;
+      const newer = agg.filter((b) => b.time > lastKnownTime);
+      if (!newer.length) continue;
+      const merged = canonicalizeBars(cur.concat(newer), tfStr, symbol, { now });
+      cur = limit > 0 && merged.length > limit ? merged.slice(-limit) : merged;
+      changed = true;
+    } catch {
+      // Try next lower TF in chain.
+    }
+  }
+  return changed ? cur : bars;
+}
+
+export function resolveFeedEndpoint(raw, fallback = 'https://noobchart-fxcm.go.altare.global/api/fxcm/market') {
+  const candidate = String(raw || '').trim();
+  if (!candidate) return fallback;
+  try {
+    const u = new URL(candidate);
+    const host = u.hostname.toLowerCase();
+    const isLocal = u.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost');
+    if (u.protocol === 'https:' || isLocal) return u.toString();
+  } catch {}
+  return fallback;
+}
+
+export function describeFeedHost(rawEndpoint) {
+  try {
+    const host = new URL(String(rawEndpoint || '')).hostname.toLowerCase();
+    if (!host) return 'FXCM Cloud';
+    if (host.endsWith('altare.global')) return 'Altare Amsterdam';
+    if (host === '127.0.0.1' || host === 'localhost') return 'Localhost';
+    return host;
+  } catch {
+    return 'FXCM Cloud';
+  }
+}

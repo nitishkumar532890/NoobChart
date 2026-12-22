@@ -5,7 +5,7 @@ function isWeekendClosed(ms){
   const d=new Date(ms),dow=d.getUTCDay(),hr=d.getUTCHours(),min=d.getUTCMinutes();
   return (dow===5&&hr>=22)||dow===6||(dow===0&&(hr<21||(hr===21&&min<55)));
 }
-export function historyCache({fetchPage,quote,now=Date.now,limit=104,expireOnRollover=false}) {
+export function historyCache({fetchPage,quote,now=Date.now,limit=104,expireOnRollover=false,isStaleLive=null}) {
   const pending=new Map(),saved=new Map();
   let generation=0;
   function page(ticker,tf,to) {
@@ -33,7 +33,8 @@ export function historyCache({fetchPage,quote,now=Date.now,limit=104,expireOnRol
     }
     const epoch=generation;
     const job=fetchPage(ticker,tf,to).then(rows=>{
-      if(epoch===generation&&rows.length){
+      const stale=!to&&typeof isStaleLive==='function'&&isStaleLive(rows,tf,ticker,now());
+      if(epoch===generation&&rows.length&&!stale){
         const lastBar=rows.at(-1).time;
         const duration=({D:1440,W:10080,M:43200}[tf]||Number(tf)||15)*60000;
         saved.set(key,{time:now(),rows,lastBar,end:lastBar+duration});

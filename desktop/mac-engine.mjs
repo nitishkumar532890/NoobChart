@@ -9,7 +9,7 @@ import path from 'node:path';
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.NC_MAC_ENGINE_PORT || 45112);
 const CACHE_DIR = process.env.NC_MAC_CACHE_DIR || path.join(os.homedir(), 'Library', 'Caches', 'com.noobchart.desktop.worker2', 'bars');
-const APP_VERSION = (process.env.NC_VERSION || 'v.1.1.1.58').trim();
+const APP_VERSION = (process.env.NC_VERSION || 'v.1.1.1.59').trim();
 const inferTier = () => {
   const explicit = String(process.env.NC_DEVICE_TIER || '').trim().toLowerCase();
   if (explicit === 'lite' || explicit === 'normal' || explicit === 'ultra') return explicit;
@@ -24,7 +24,7 @@ const MAX_MEM_ENTRIES = DEVICE_TIER === 'lite' ? 48 : DEVICE_TIER === 'ultra' ? 
 const MAX_DISK_FILES = DEVICE_TIER === 'lite' ? 96 : DEVICE_TIER === 'ultra' ? 360 : 240;
 const DISK_TTL_MS = 24 * 60 * 60 * 1000;
 const LIVE_DISK_TTL_MS = 25_000;
-const CACHE_EPOCH = 'b3';
+const CACHE_EPOCH = 'b4';
 const MAX_BARS_BODY_BYTES = 4 * 1024 * 1024;
 const ALLOWED_HOSTS = new Set([`${HOST}:${PORT}`, `localhost:${PORT}`]);
 

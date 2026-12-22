@@ -1,5 +1,6 @@
 import {historyRanges} from './ranges.mjs';
 import {historyCache} from './history-cache.mjs';
+import {canonicalizeBars,isLiveTailStale} from './canonical-bars.mjs';
 import {gzipSync} from 'node:zlib';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
@@ -20,7 +21,12 @@ const steps={'1':1,'2':2,'3':3,'5':5,'15':15,'30':30,'60':60,'120':120,'240':240
 import {repairMonths,monthIndex} from './altare-months.mjs';
 export function createFeed(enabled=false) {
  const symbols=new Map(), quotes=new Map(), watches=new Set(), requests=new Map(), liveBySymbol=new Map();
- const cache=historyCache({fetchPage,expireOnRollover:true,quote:s=>watches.has(s)&&quotes.get(s)});
+ const cache=historyCache({
+   fetchPage,
+   expireOnRollover:true,
+   quote:s=>watches.has(s)&&quotes.get(s),
+   isStaleLive:(rows,tf,ticker,ts)=>isLiveTailStale(rows,tf,ts,ticker),
+ });
  const archive=historyRanges({budget:130000});
  // Serve adjacent historical ranges even when a new candle has shifted the cursor.
  async function page(ticker,tf,to,depth=300,interactive=false){
@@ -103,9 +109,11 @@ export function createFeed(enabled=false) {
    const job=requests.get(k);if(!job)return;
    clearTimeout(job.timer);requests.delete(k);
    // Only the SDK end marker confirms that this window is complete.
-   const rows=complete?[...job.rows.values()].filter(b=>!job.to||b.time<=job.to).sort((a,b)=>a.time-b.time):[];
+   const rawRows=complete?[...job.rows.values()].filter(b=>!job.to||b.time<=job.to).sort((a,b)=>a.time-b.time):[];
+   const rows=canonicalizeBars(rawRows,job.tf,job.ticker,{stripStaleFlatTail:job.to===0});
+   const staleLive=job.to===0&&isLiveTailStale(rows,job.tf,Date.now(),job.ticker);
    const safe=job.to>0&&job.to<Date.now()-(job.tf==='M'?32*86400000:steps[job.tf]*60000);
-   archive.put(job.ticker+'|'+job.tf,rows,safe?job.to:0);
+   if(!staleLive)archive.put(job.ticker+'|'+job.tf,rows,safe?job.to:0);
    if(job.to===0&&rows.length){
      const lastBar=rows.at(-1),now=Date.now(),prevQ=quotes.get(job.ticker);
      if(lastBar&&Number.isFinite(lastBar.close)&&lastBar.close>0&&now-lastBar.time<120_000&&(!prevQ||now-prevQ.time>6_000)){

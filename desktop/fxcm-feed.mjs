@@ -1,107 +1,32 @@
 import {readFileSync,writeFileSync} from 'node:fs';
 import {historyReader} from './fxcm/history-reader.mjs';
 import {historyStore} from './fxcm/history-store.mjs';
+import {
+  TF_MINUTES,
+  tfStepMs,
+  isPhantomWeekendStub,
+  isFlatZeroVolBar as isFlatBar,
+  medianClose,
+  stripOutlierStubsAgainstRef,
+  canonicalizeBars,
+  isLiveTailStale,
+  healStaleLiveTail,
+  resolveFeedEndpoint,
+  describeFeedHost,
+} from './fxcm/canonical-bars.mjs';
 import {join,dirname} from 'node:path';
 import {homedir} from 'node:os';
 
-const endpoint='https://noobchart-fxcm.go.altare.global/api/fxcm/market';
+export { isPhantomWeekendStub };
+
+// Host-agnostic upstream URL: switch between Altare, Azure, Hetzner, Railway, Fly, or local
+// via NC_FXCM_FEED_URL without changing any sanitization or self-healing code.
+const endpoint=resolveFeedEndpoint(process.env.NC_FXCM_FEED_URL);
 const fxcmDir=join(homedir(),'Library/Application Support/NoobChart-Worker2/FXCM');
 const keyPath=join(fxcmDir,'cloud.key');
 
-const TF_MINUTES = {
-  '1': 1, '2': 2, '3': 3, '5': 5, '15': 15, '30': 30,
-  '60': 60, '120': 120, '240': 240,
-  D: 1440, W: 10080, M: 43200,
-};
-
-function tfStepMs(tf) {
-  const mins = TF_MINUTES[String(tf || '15')] || Number(tf) || 15;
-  return mins * 60_000;
-}
-
-// Detect FXCM closed-weekend rollover echo bars (e.g. Sat 22:00/23:00 UTC flat O=H=L=C, vol=0).
-// Never drops real open-session dojis or partial bars missing OHLC fields.
-export function isPhantomWeekendStub(b) {
-  if (!b || !Number.isFinite(b.time)) return false;
-  if (!Number.isFinite(b.open) || !Number.isFinite(b.high) || !Number.isFinite(b.low) || !Number.isFinite(b.close)) {
-    return false;
-  }
-  if (Number(b.volume || 0) > 0) return false;
-  if (!(b.high === b.low && b.open === b.close && b.open === b.high)) return false;
-  const d = new Date(b.time);
-  const dow = d.getUTCDay();
-  const hr = d.getUTCHours();
-  const min = d.getUTCMinutes();
-  return (dow === 5 && hr >= 22) || dow === 6 || (dow === 0 && (hr < 21 || (hr === 21 && min < 55)));
-}
-
-function isCorruptedClosedOrSpikeBar(b, tf = '', symbol = '', prev = null) {
-  if (!b || !Number.isFinite(b.time) || !Number.isFinite(b.open) || !Number.isFinite(b.high) || !Number.isFinite(b.low) || !Number.isFinite(b.close)) {
-    return false;
-  }
-  if (Number(b.volume || 0) > 0) return false;
-  const tfStr = String(tf || '');
-  const isIntraday = !['D', 'W', 'M'].includes(tfStr);
-  const isCrypto = /^(BTC|ETH|LTC|SOL|XRP|BCH|ADA|DOT|LINK|AVAX|DOGE)/i.test(String(symbol || ''));
-  const dow = new Date(b.time).getUTCDay();
-  if (isIntraday && dow === 6) {
-    const rngPct = b.high > 0 ? (b.high - b.low) / b.high : 0;
-    if (!isCrypto || rngPct > 0.10) return true;
-  }
-  if (prev && Number.isFinite(prev.close) && prev.close > 0) {
-    const openJump = Math.abs(b.open - prev.close) / prev.close;
-    const closeSnap = Math.abs(b.close - prev.close) / prev.close;
-    // Strip corrupted open-glitch spikes on intraday, D, and W (e.g. USOIL Sat 45.98->81.85).
-    if (tfStr !== 'M' && (b.open === b.low || b.open === b.high) && openJump > 0.25 && closeSnap < 0.05) return true;
-    if (isIntraday && (b.open === b.low || b.open === b.high) && openJump > 0.20 && closeSnap < 0.03) return true;
-    // Strip isolated flat 2015/2016 Demo placeholder bars (e.g. NAS100 4338.9, SPX500 2066.68, US30 17791).
-    const isFlat = b.open === b.close && b.high === b.low && b.open === b.high;
-    if (tfStr !== 'M' && isFlat && Math.abs(b.close - prev.close) / prev.close > 0.20) return true;
-  }
-  return false;
-}
-
-function isFlatBar(b) {
-  return Boolean(b && Number(b.volume || 0) === 0 && Number.isFinite(b.close) &&
-    b.open === b.close && b.high === b.low && b.open === b.high);
-}
-
-function medianClose(rows) {
-  const vals = rows.map(b => b?.close).filter(v => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
-  if (!vals.length) return 0;
-  return vals[vals.length >> 1];
-}
-
-function stripOutlierStubsAgainstRef(bars, refClose) {
-  if (!Array.isArray(bars) || !bars.length || !(refClose > 0)) return bars;
-  return bars.filter(b => !(isFlatBar(b) && Math.abs(b.close - refClose) / refClose > 0.20));
-}
-
 function sanitizeAndSortBars(rows, tf = '', symbol = '') {
-  if (!Array.isArray(rows) || !rows.length) return [];
-  const byTime = new Map();
-  for (const row of rows) {
-    if (!row || !Number.isFinite(row.time)) continue;
-    if (Number.isFinite(row.open) && Number.isFinite(row.close)) {
-      const ocMax = Math.max(row.open, row.close);
-      const ocMin = Math.min(row.open, row.close);
-      const high = Number.isFinite(row.high) ? Math.max(row.high, ocMax) : ocMax;
-      const low = Number.isFinite(row.low) ? Math.min(row.low, ocMin) : ocMin;
-      byTime.set(row.time, high === row.high && low === row.low ? row : {...row, high, low});
-    } else {
-      byTime.set(row.time, row);
-    }
-  }
-  const sorted = [...byTime.values()].sort((a, b) => a.time - b.time);
-  const out = [];
-  for (const b of sorted) {
-    if (isCorruptedClosedOrSpikeBar(b, tf, symbol, out.at(-1) || null)) continue;
-    out.push(b);
-  }
-  while (out.length > 0 && isPhantomWeekendStub(out[out.length - 1])) {
-    out.pop();
-  }
-  return out;
+  return canonicalizeBars(rows, tf, symbol);
 }
 
 // The WebView receives only quotes and bars. The VM credential stays in this process.
@@ -191,15 +116,24 @@ export function createFeed(enabled=false) {
   const metaPath=keyPath+'.symbols-v29';
   let meta;
   const backends=()=>[
-    {id:'fxcm',label:'FXCM',source:'Altare Amsterdam',phase:/^[a-f0-9]{64}$/.test(key)?'ready':'unpaired'},
+    {id:'fxcm',label:'FXCM',source:describeFeedHost(endpoint),phase:/^[a-f0-9]{64}$/.test(key)?'ready':'unpaired'},
   ];
+  async function healLive(bars,tf,symbol,limit){
+    const healed=await healStaleLiveTail(bars,tf,symbol,async(helperTf,neededLimit=300)=>{
+      const lr=await charts.query({op:'bars',symbol,tf:helperTf,to:0,limit:neededLimit});
+      return Array.isArray(lr?.bars)?lr.bars:[];
+    },{limit});
+    return healed;
+  }
   async function query(p){
     if(p.op==='backends')return {phase:key?'ready':'offline',backends:backends()};
     // Speculative requests share foreground work, but never change the saved chart.
     if(p.op==='warm'&&Object.hasOwn(TF_MINUTES,p.tf)&&/^[A-Z0-9._-]{1,48}$/.test(p.symbol))
       return charts.query({op:'bars',symbol:p.symbol,tf:p.tf,to:0,limit:300,warm:true});
     if(p.op==='preview'&&key&&Object.hasOwn(TF_MINUTES,p.tf)&&/^[A-Z0-9._-]{1,48}$/.test(p.symbol)){
-      return {bars:await history.currentSnapshot(p.symbol,p.tf,p.limit)};
+      const snap=await history.currentSnapshot(p.symbol,p.tf,p.limit);
+      if(!snap.length||isLiveTailStale(snap,p.tf,Date.now(),p.symbol))return {bars:[]};
+      return {bars:snap};
     }
     if(p.op==='symbols'&&key&&meta&&Date.now()-meta.at<86400000)return {...meta.data,backends:backends()};
     if(p.op==='bars'&&!Number(p.to)&&!Number(p.from)&&meta&&
@@ -211,9 +145,18 @@ export function createFeed(enabled=false) {
     if(p.op==='bars'&&!Number(p.to)&&!Number(p.from)&&p.limit==='3'&&Object.hasOwn(TF_MINUTES,p.tf)){
       // A rollover must bypass the 2.5s response cache for this timeframe.
       const d=await paired({op:'bars',symbol:p.symbol,tf:p.tf,to:0,compact:true},5200);
+      if(d?.phase==='ready'&&Array.isArray(d.bars)&&d.bars.length){
+        const healed=await healLive(d.bars,p.tf,p.symbol,300);
+        return {...d,bars:healed.slice(-3),...(healed!==d.bars?{healedFromLower:true}:{})};
+      }
       return {...d,bars:d.bars?.slice(-3)};
     }
     const res=await charts.query(p);
+    if(p.op==='bars'&&!Number(p.to)&&!Number(p.from)&&p.anchor!=='from'&&res?.phase==='ready'&&Array.isArray(res.bars)&&res.bars.length&&Object.hasOwn(TF_MINUTES,p.tf)){
+      const lim=Math.max(1,Math.min(2400,Math.trunc(Number(p.limit)||300)));
+      const healed=await healLive(res.bars,p.tf,p.symbol,lim);
+      if(healed!==res.bars)return {...res,bars:healed,healedFromLower:true};
+    }
     return p.op==='symbols'?{...res,backends:backends()}:res;
   }
   // Establish the connection and fetch metadata while WebKit loads the chart.
@@ -308,7 +251,9 @@ export function recentCharts(page,now=Date.now,altare=false,quotePrice=null,read
       if(closed)return data;
       if(data.phase==='ready'){
         if(data.bars?.length){
-          remember(key,{data,at:now(),last:data.bars.at(-1).time});
+          const liveTicks=(fresh.get(p.symbol)||0)>=now()-60000;
+          const staleLive=!to&&!from&&liveTicks&&isLiveTailStale(data.bars,p.tf,now(),p.symbol);
+          if(!staleLive)remember(key,{data,at:now(),last:data.bars.at(-1).time});
         }else if(to>0&&to<now()-86400000&&data.noData){
           rememberEmpty(key,data);
         }

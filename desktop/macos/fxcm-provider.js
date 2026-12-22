@@ -313,8 +313,22 @@
     return isFlat&&Math.abs(b.close-ref)/ref>0.20;
   }
 
+  function isEquityTicker(symbol=''){
+    return /\.(US|EXT|DE|FR|UK|AU|HK|IT|ES|NL|CH|CA)$/i.test(String(symbol||''));
+  }
+  function isFlatZeroVolBar(b){
+    return Boolean(b&&Number(b.volume||0)===0&&Number.isFinite(b.open)&&Number.isFinite(b.high)&&
+      Number.isFinite(b.low)&&Number.isFinite(b.close)&&b.high===b.low&&b.open===b.close&&b.open===b.high);
+  }
+  function isWeekendClosedNow(ms=Date.now()){
+    const d=new Date(ms),dow=d.getUTCDay(),hr=d.getUTCHours(),min=d.getUTCMinutes();
+    return (dow===5&&hr>=22)||dow===6||(dow===0&&(hr<21||(hr===21&&min<55)));
+  }
   function cleanBars(rows,tf='',symbol=''){
     if(!Array.isArray(rows)||!rows.length)return [];
+    const tfStr=String(tf||'');
+    const isIntraday=!['D','W','M'].includes(tfStr);
+    const step=tfStepMs(tfStr);
     const byTime=new Map();
     for(const b of rows){
       if(!b||!Number.isFinite(b.time)||!Number.isFinite(b.open)||!Number.isFinite(b.close))continue;
@@ -324,11 +338,21 @@
     }
     const sorted=[...byTime.values()].sort((a,b)=>a.time-b.time);
     const out=[];
+    const poisonedCloses=new Set();
     for(const b of sorted){
-      if(isCorruptedClosedOrSpikeBar(b,tf,symbol,out.at(-1)||null))continue;
+      if(isCorruptedClosedOrSpikeBar(b,tfStr,symbol,out.at(-1)||null)){
+        if(Number.isFinite(b.close))poisonedCloses.add(b.close);
+        continue;
+      }
+      // Strip flat zero-volume echo stubs inheriting a dropped spike close (e.g. USOIL 30m 81.850).
+      if(isIntraday&&isFlatZeroVolBar(b)&&poisonedCloses.has(b.close))continue;
       out.push(b);
     }
     while(out.length>0&&isPhantomStub(out[out.length-1]))out.pop();
+    if(isIntraday&&!isEquityTicker(symbol)&&out.length>1&&!isWeekendClosedNow()){
+      const now=Date.now();
+      while(out.length>1&&isFlatZeroVolBar(out[out.length-1])&&now-out[out.length-1].time>=step*2)out.pop();
+    }
     return out;
   }
 
@@ -1046,7 +1070,13 @@
       if(isLiveTail){
         const hit=barMemo.get(memoKey);
         const ttl=tf==='D'||tf==='W'||tf==='M'?600000:120000;
-        if(hit?.rows?.length&&(!cfg.primary||currentPeriod(hit.rows.at(-1),tf,Date.now(),symbol))){
+        const isIntraday=!['D','W','M'].includes(tf);
+        const hitTail=hit?.rows?.at(-1);
+        const nowMs=Date.now();
+        const staleHitTail=isIntraday&&!isEquityTicker(symbol)&&!isWeekendClosedNow(nowMs)&&
+          (!hitTail||nowMs-hitTail.time>=Math.max(tfStepMs(tf)*2,120000));
+        const badFlatPreview=isIntraday&&!isEquityTicker(symbol)&&isFlatZeroVolBar(hitTail)&&nowMs-hitTail.time>=tfStepMs(tf);
+        if(hit?.rows?.length&&!badFlatPreview&&!staleHitTail&&(!cfg.primary||currentPeriod(hitTail,tf,nowMs,symbol))){
           const snap=hit.rows.slice(-target);
           preview=snap;
           onBatch?.([...snap]);
@@ -1075,7 +1105,13 @@
           void call('preview',{symbol,tf,limit:String(target)}).then(res=>{
             if(finished||opts?.signal?.aborted)return;
             const rows=cleanBars(res?.bars,tf,symbol).slice(-target);
-            if(rows.length&&(!cfg.primary||currentPeriod(rows.at(-1),tf,Date.now(),symbol))){preview=rows;onBatch([...rows])}
+            const pTail=rows.at(-1);
+            const nowMs=Date.now();
+            const isIntraday=tf!=='D'&&tf!=='W'&&tf!=='M';
+            const badFlat=isIntraday&&!isEquityTicker(symbol)&&isFlatZeroVolBar(pTail)&&nowMs-pTail.time>=tfStepMs(tf);
+            const staleTail=isIntraday&&!isEquityTicker(symbol)&&!isWeekendClosedNow(nowMs)&&
+              (!pTail||nowMs-pTail.time>=Math.max(tfStepMs(tf)*2,120000));
+            if(rows.length&&!badFlat&&!staleTail&&(!cfg.primary||currentPeriod(pTail,tf,nowMs,symbol))){preview=rows;onBatch([...rows])}
           }).catch(()=>{});
         }
         try{bars=await request}finally{finished=true}
