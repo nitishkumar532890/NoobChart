@@ -2607,15 +2607,29 @@ html[data-theme="light"] .nc-alert-pill-btn:hover {
   opacity: 1;
   background: rgba(0, 0, 0, 0.12);
 }
-/* TradingView parity: hide alert modify/drag controls until cursor hovers or drags. */
-.nc-alert-line-row .nc-alert-pill {
-  gap: 0;
-  padding: 0 7px;
-  opacity: 0.9;
+/* TradingView parity: alert line shows ONLY the dashed line at rest.
+   Hovering anywhere on the line reveals the full pill + modify buttons. */
+.nc-alert-line-dash::after {
+  top: -8px;
+  height: 16px;
 }
-.nc-alert-line-row .nc-alert-pill-grip,
-.nc-alert-line-row .nc-alert-pill-btn,
-.nc-alert-line-row .nc-alert-step-btn,
+.nc-alert-line-row .nc-alert-pill {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translate(-50%, -50%) scale(0.96);
+  gap: 4px;
+  padding: 0 6px;
+  transition: opacity 0.12s ease, visibility 0.12s ease, transform 0.12s ease;
+}
+.nc-alert-line-row:hover .nc-alert-pill,
+.nc-alert-line-row:focus-within .nc-alert-pill,
+.nc-alert-line-row.is-dragging .nc-alert-pill {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translate(-50%, -50%) scale(1);
+}
 .nc-drawing-alert-badge .nc-alert-pill-btn {
   opacity: 0;
   width: 0;
@@ -2628,31 +2642,12 @@ html[data-theme="light"] .nc-alert-pill-btn:hover {
   pointer-events: none;
   flex: 0 0 0;
 }
-.nc-alert-line-row:hover .nc-alert-pill,
-.nc-alert-line-row:focus-within .nc-alert-pill,
-.nc-alert-line-row.is-dragging .nc-alert-pill {
-  gap: 4px;
-  padding: 0 6px;
-  opacity: 1;
-}
-.nc-alert-line-row:hover .nc-alert-pill-grip,
-.nc-alert-line-row:focus-within .nc-alert-pill-grip,
-.nc-alert-line-row.is-dragging .nc-alert-pill-grip {
-  opacity: 0.75;
-  width: 10px;
-  max-width: 12px;
-  flex: 0 0 10px;
-  margin-right: 1px;
-}
-.nc-alert-line-row:hover .nc-alert-pill-btn,
-.nc-alert-line-row:focus-within .nc-alert-pill-btn,
-.nc-alert-line-row.is-dragging .nc-alert-pill-btn,
 .nc-drawing-alert-badge:hover .nc-alert-pill-btn,
 .nc-drawing-alert-badge:focus-within .nc-alert-pill-btn {
-  opacity: 0.82;
-  width: 17px;
+  opacity: 0.85;
+  width: 15px;
   max-width: 20px;
-  flex: 0 0 17px;
+  flex: 0 0 15px;
   pointer-events: auto;
 }
 .vela-widget-topbar .vela-widget-symbol {

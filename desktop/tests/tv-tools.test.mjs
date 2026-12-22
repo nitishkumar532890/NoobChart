@@ -414,8 +414,10 @@ test('alert hover CSS hides modify buttons at rest and reveals on hover, session
   const sb = readFileSync(new URL('../../chart/session-breaks.js', import.meta.url), 'utf8');
   const rt = readFileSync(new URL('../macos/chart-runtime.js', import.meta.url), 'utf8');
   const fx = readFileSync(new URL('../macos/fxcm-provider.js', import.meta.url), 'utf8');
-  assert.match(tools, /\.nc-alert-line-row \.nc-alert-pill-btn/);
-  assert.match(tools, /\.nc-alert-line-row:hover \.nc-alert-pill-btn/);
+  assert.match(tools, /\.nc-alert-line-row \.nc-alert-pill\{/);
+  assert.match(tools, /\.nc-alert-line-row:hover \.nc-alert-pill,/);
+  assert.match(tools, /sanitizeFavPos/);
+  assert.match(tools, /closest\('\[data-nc-w2-fav-star\]'\)/);
   assert.match(sb, /'1W'/);
   assert.match(sb, /0\.72/);
   assert.match(sb, /Math\.abs\(x - lastDrawnX\) >= 8/);

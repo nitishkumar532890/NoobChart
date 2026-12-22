@@ -138,8 +138,18 @@
     try { if (typeof localStorage !== 'undefined') localStorage.setItem(k, v); } catch {}
   }
 
+  function sanitizeFavPos(pos) {
+    const rawX = Number(pos?.x);
+    const rawY = Number(pos?.y);
+    const vw = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 200 ? window.innerWidth : 1280;
+    const vh = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 150 ? window.innerHeight : 800;
+    const x = Number.isFinite(rawX) ? Math.max(52, Math.min(vw - 180, rawX)) : 68;
+    const y = Number.isFinite(rawY) ? Math.max(48, Math.min(vh - 56, rawY)) : 132;
+    return { x, y };
+  }
+
   favOpen = readStr(FAV_OPEN_KEY) === '1';
-  favPos = readJson(FAV_POS_KEY, { x: 68, y: 132 });
+  favPos = sanitizeFavPos(readJson(FAV_POS_KEY, { x: 68, y: 132 }));
 
   function parseColorRgba(raw, alpha) {
     const s = String(raw || '').trim();
@@ -690,7 +700,7 @@
         cursor:pointer;flex:none;margin:auto auto 8px!important;padding:0!important;
         transition:background .12s ease,color .12s ease;
       }
-      .vela-dtb > .nc-w2-fav-star svg{width:22px!important;height:22px!important;display:block}
+      .vela-dtb > .nc-w2-fav-star svg{width:22px!important;height:22px!important;display:block;pointer-events:none}
       .vela-dtb > .nc-w2-fav-star:hover{background:rgba(128,128,128,.16);color:var(--vela-fg, #131722)}
       .vela-dtb > .nc-w2-fav-star.is-active{background:var(--c-text, #131722);color:var(--c-bg, #ffffff)}
       html[data-canvas-tone="dark"] .vela-dtb > .nc-w2-fav-star.is-active{background:#f1f5f9;color:#131722}
@@ -699,11 +709,11 @@
         position:fixed;left:4px;bottom:44px;width:36px!important;height:36px!important;
         border-radius:8px!important;background:var(--vela-surface,#fff)!important;
         border:1px solid var(--vela-border-strong,rgba(0,0,0,.18))!important;
-        box-shadow:0 4px 12px rgba(0,0,0,.22);z-index:28;display:inline-flex!important;
+        box-shadow:0 4px 12px rgba(0,0,0,.22);z-index:60;display:inline-flex!important;
         margin:0!important;
       }
       #nc-w2-fav-bar{
-        position:fixed;z-index:32;display:inline-flex;align-items:center;gap:2px;height:38px;
+        position:fixed;z-index:60;display:inline-flex;align-items:center;gap:2px;height:38px;
         padding:3px 5px;border-radius:10px;background:#131722;
         border:1px solid rgba(255,255,255,.14);box-shadow:0 10px 28px rgba(0,0,0,.44);
         user-select:none;
@@ -725,33 +735,30 @@
       .nc-w2-fav-btn:hover{background:rgba(148,163,184,.18)}
       .nc-w2-fav-btn.is-active{background:#2962ff;color:#ffffff}
       .nc-w2-fav-btn svg{width:17px;height:17px}
-      /* TradingView parity: hide alert modify/drag buttons until cursor hovers or drags the alert. */
-      .nc-alert-line-row .nc-alert-pill{gap:0;padding:0 7px;transition:padding .12s ease,gap .12s ease,box-shadow .12s ease,opacity .12s ease;opacity:.9}
-      .nc-alert-line-row .nc-alert-pill-grip,
-      .nc-alert-line-row .nc-alert-pill-btn,
-      .nc-alert-line-row .nc-alert-step-btn,
+      /* TradingView parity: alert line shows ONLY the dashed line at rest.
+         Hovering anywhere on the dashed line reveals the full pill + modify buttons. */
+      .nc-alert-line-dash::after{top:-8px!important;height:16px!important}
+      .nc-alert-line-row .nc-alert-pill{
+        opacity:0!important;visibility:hidden!important;pointer-events:none!important;
+        transform:translate(-50%,-50%) scale(.96)!important;gap:4px;padding:0 6px;
+        transition:opacity .12s ease,visibility .12s ease,transform .12s ease!important
+      }
+      .nc-alert-line-row:hover .nc-alert-pill,
+      .nc-alert-line-row:focus-within .nc-alert-pill,
+      .nc-alert-line-row.is-dragging .nc-alert-pill{
+        opacity:1!important;visibility:visible!important;pointer-events:auto!important;
+        transform:translate(-50%,-50%) scale(1)!important
+      }
       .nc-drawing-alert-badge .nc-alert-pill-btn{
         opacity:0!important;width:0!important;max-width:0!important;min-width:0!important;
         padding:0!important;margin:0!important;border:0!important;overflow:hidden!important;
         pointer-events:none!important;flex:0 0 0!important;transition:opacity .12s ease,width .12s ease,max-width .12s ease
       }
-      .nc-alert-line-row:hover .nc-alert-pill,
-      .nc-alert-line-row:focus-within .nc-alert-pill,
-      .nc-alert-line-row.is-dragging .nc-alert-pill{gap:4px;padding:0 6px;opacity:1}
-      .nc-alert-line-row:hover .nc-alert-pill-grip,
-      .nc-alert-line-row:focus-within .nc-alert-pill-grip,
-      .nc-alert-line-row.is-dragging .nc-alert-pill-grip{opacity:.75!important;width:10px!important;max-width:12px!important;flex:0 0 10px!important;margin-right:1px!important}
-      .nc-alert-line-row:hover .nc-alert-pill-btn,
-      .nc-alert-line-row:focus-within .nc-alert-pill-btn,
-      .nc-alert-line-row.is-dragging .nc-alert-pill-btn,
       .nc-drawing-alert-badge:hover .nc-alert-pill-btn,
       .nc-drawing-alert-badge:focus-within .nc-alert-pill-btn{
-        opacity:.82!important;width:17px!important;max-width:20px!important;flex:0 0 17px!important;pointer-events:auto!important
+        opacity:.85!important;width:15px!important;max-width:20px!important;flex:0 0 15px!important;pointer-events:auto!important
       }
-      .nc-alert-line-row:hover .nc-alert-pill-btn:hover,
       .nc-drawing-alert-badge:hover .nc-alert-pill-btn:hover{opacity:1!important}
-      .nc-drawing-alert-badge{gap:4px;padding:0 7px 0 6px;opacity:.9}
-      .nc-drawing-alert-badge:hover,.nc-drawing-alert-badge:focus-within{opacity:1}
     `;
     document.head.appendChild(st);
   }
@@ -770,8 +777,13 @@
   }
 
   function mountFavBar() {
-    if (typeof document === 'undefined' || !document.body || favBarEl) return;
+    if (typeof document === 'undefined' || !document.body) return;
+    if (favBarEl) {
+      if (!favBarEl.isConnected) document.body.appendChild(favBarEl);
+      return;
+    }
     ensureStyles();
+    favPos = sanitizeFavPos(favPos);
     const bar = document.createElement('div');
     bar.id = 'nc-w2-fav-bar';
     bar.hidden = !favOpen;
@@ -845,6 +857,14 @@
     document.addEventListener('click', e => {
       const t = e.target;
       if (!(t instanceof Element)) return;
+      const star = t.closest('[data-nc-w2-fav-star]');
+      if (star) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        toggleFavBar();
+        return;
+      }
       const menuRow = t.closest('[data-menu-favbar]');
       if (menuRow) {
         e.preventDefault();
@@ -881,8 +901,19 @@
   function renderFavBar() {
     syncFavControls();
     if (!favBarEl || !favToolsEl) return;
+    if (!favBarEl.isConnected && typeof document !== 'undefined' && document.body) {
+      document.body.appendChild(favBarEl);
+    }
+    favPos = sanitizeFavPos(favPos);
+    favBarEl.style.left = `${Math.round(favPos.x)}px`;
+    favBarEl.style.top = `${Math.round(favPos.y)}px`;
     const ch = window.__ncActiveWorkspace?.active?.chart;
-    const list = currentFavList();
+    let list = currentFavList();
+    // Never leave the star button active with an empty hidden bar.
+    if (favOpen && list.length === 0) {
+      saveFavList(STARTER_FAVS);
+      list = STARTER_FAVS.slice();
+    }
     favBarEl.hidden = !favOpen || list.length === 0;
     const curRaw = typeof ch?.drawings?.getTool === 'function' ? ch.drawings.getTool() : null;
     const cur = curRaw === 'position' && activePosToolAlias ? activePosToolAlias : curRaw;
@@ -1095,10 +1126,7 @@
       btn.setAttribute('aria-label', 'Favorite Drawing Tools');
       btn.setAttribute('aria-pressed', String(favOpen));
       btn.innerHTML = favOpen ? STAR_FILLED : STAR_OUTLINE;
-      btn.addEventListener('click', e => {
-        e.stopPropagation();
-        toggleFavBar();
-      });
+      btn.style.pointerEvents = 'auto';
     }
     mountZoom(root);
     starBtnEl = btn;

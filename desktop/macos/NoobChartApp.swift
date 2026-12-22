@@ -29,7 +29,7 @@ final class LocalEngineSupervisor {
         env["NC_MAC_ENGINE_PORT"] = "\(port)"
         env["NC_W2_KEY"] = key
         env["NC_FXCM_DEMO"] = "1"
-        env["NC_VERSION"] = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.57"
+        env["NC_VERSION"] = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.58"
         env["NC_DEVICE_TIER"] = ChartWindowController.computeDeviceTier()
         proc.environment = env
         proc.standardOutput = FileHandle.nullDevice
@@ -114,7 +114,7 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
     (function() {
       if (!["https://www.noobchart.com", "https://noobchart.com"].includes(location.origin)) return;
       if (window.__NC_DESKTOP__) return;
-      const version = "v.1.1.1.57";
+      const version = "v.1.1.1.58";
       window.__NC_DESKTOP__ = { platform: "macos", arch: "x86_64", version: version, nativeTabs: true };
       window.__NC_DEVICE_PROFILE__ = \(profileJson);
       const pending = new Map();
@@ -239,7 +239,7 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
         wv.allowsMagnification = false
         wv.wantsLayer = true
         wv.layer?.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-        wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) NoobChartDesktop/1.1.1.57 Safari/605.1.15"
+        wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) NoobChartDesktop/1.1.1.58 Safari/605.1.15"
         self.webView = wv
 
         let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
@@ -1025,7 +1025,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func showAbout(_ sender: Any?) {
-        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.57"
+        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.58"
         let alert = NSAlert()
         alert.messageText = "NoobChart Worker 2 (Intel x86_64)"
         alert.informativeText = "Version \(ver)\nHybrid Native macOS WebKit/Metal + Instant Local Shell + SSD Bar Cache Engine."
