@@ -85,6 +85,7 @@ function finishReq(id, complete = false) {
     db.putBars(job.ticker, job.tf, clean, {
       refPrice: quotes.get(job.ticker)?.bid || 0,
       touchMeta: job.to === 0,
+      fetchedAt: job.startedAt || 0,
     });
   }
   job.resolve(clean);
@@ -109,6 +110,7 @@ function fetchRaw(ticker, tf, to = 0, maxBars = 300) {
         ticker,
         tf,
         to,
+        startedAt: Date.now(),
         rows: new Map(),
         resolve,
         timer: setTimeout(() => finishReq(id, false), 18_000),
@@ -159,6 +161,7 @@ async function loadBars(ticker, tf, to = 0, depth = 300) {
 
   let baseRows = cached;
   const refreshRemote = async () => {
+    const fetchStartAt = Date.now();
     const reqDepth = Math.min(1200, Math.max(300, needBase));
     const pages = Math.min(2, Math.max(1, Math.ceil(needBase / reqDepth)));
     let cursor = to;
@@ -180,7 +183,11 @@ async function loadBars(ticker, tf, to = 0, depth = 300) {
       if (!to && db.getBars(ticker, baseTf, 0, needBase).length >= needBase) break;
     }
     if (fetched.length) {
-      db.putBars(ticker, baseTf, fetched, { refPrice: quotes.get(ticker)?.bid || 0, touchMeta: !to });
+      db.putBars(ticker, baseTf, fetched, {
+        refPrice: quotes.get(ticker)?.bid || 0,
+        touchMeta: !to,
+        fetchedAt: fetchStartAt,
+      });
     }
   };
   if (swrEligible && phase === 'ready') {
@@ -421,17 +428,21 @@ const server = createServer(async (req, res) => {
     const to = Math.max(0, Math.min(Date.now(), Math.trunc(Number(args.to) || 0)));
     const depth = Math.min(2400, Math.max(1, Math.trunc(Number(args.depth) || 300)));
     const cKey = `${ticker}|${tf}|${to}|${depth}`;
-    const hit = respCache.get(cKey);
     const wantsGz = /\bgzip\b/.test(req.headers['accept-encoding'] || '');
-    if (hit && Date.now() < hit.exp) {
-      if (wantsGz && hit.gz) { res.setHeader('Content-Encoding', 'gzip'); return res.end(hit.gz); }
-      return res.end(hit.body);
+    // Only cache historical (to > 0) responses; live (to === 0) reads come straight from SQLite+forming
+    // in < 1ms so live candle closes never snap backwards to a cached snapshot.
+    if (to > 0) {
+      const hit = respCache.get(cKey);
+      if (hit && Date.now() < hit.exp) {
+        if (wantsGz && hit.gz) { res.setHeader('Content-Encoding', 'gzip'); return res.end(hit.gz); }
+        return res.end(hit.body);
+      }
     }
     const bars = await loadBars(ticker, tf, to, depth);
     const body = JSON.stringify({ phase, count: symbols.size, bars });
     const gz = body.length > 1500 ? gzipSync(body, { level: 1 }) : null;
-    if (bars.length && phase === 'ready') {
-      const ttl = to > 0 && to < Date.now() - 86_400_000 ? 600_000 : 1500;
+    if (to > 0 && bars.length && phase === 'ready') {
+      const ttl = to < Date.now() - 86_400_000 ? 600_000 : 10_000;
       respCache.delete(cKey);
       respCache.set(cKey, { body, gz, exp: Date.now() + ttl });
       if (respCache.size > 256) respCache.delete(respCache.keys().next().value);

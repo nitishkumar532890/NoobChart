@@ -839,7 +839,7 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
       } else {
         stampLiveDrawings(activeSymbolKey);
       }
-    } else if ((!allowLegacyFallback || !globalOn()) && inChart.length > 0) {
+    } else if ((!allowLegacyFallback || !globalOn()) && inChart.length > 0 && !worker2) {
       // Secondary chart cell or independent Global Sync OFF tab/window with no scoped drawings yet must stay isolated
       void loadSymbolDrawingsIntoChart(activeSymbolKey);
     } else if (inChart.length > 0) {

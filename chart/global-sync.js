@@ -32,9 +32,18 @@ export function isMainWindow() {
 // Read once at boot so a restored window URL cannot override a newer choice.
 const worker2 = Boolean(globalThis.__ncSyncGuardInstalled);
 const MASTER_KEY = 'nc_w2_global_drawings_v1';
+const ENABLE_ALL_SYNC_MIGRATION = 'nc_w2_enable_all_sync_v1';
 function defaultGlobalSyncForBoot() {
   if (worker2) {
-    try { return window.localStorage.getItem(MASTER_KEY) !== '0'; } catch { return true; }
+    try {
+      if (window.localStorage.getItem(ENABLE_ALL_SYNC_MIGRATION) !== '1') {
+        window.localStorage.setItem(ENABLE_ALL_SYNC_MIGRATION, '1');
+        window.localStorage.setItem(MASTER_KEY, '1');
+        window.localStorage.setItem('noobchart_drawings_sync_off_v1', '0');
+        return true;
+      }
+      return window.localStorage.getItem(MASTER_KEY) !== '0';
+    } catch { return true; }
   }
   const params = getUrlParams();
   const q = params.get('global_sync');

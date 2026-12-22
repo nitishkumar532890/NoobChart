@@ -104,16 +104,39 @@ export function createCandleDB(dbPath = '/var/lib/noobchart-fxcm/candles.db') {
 
   const forming = new Map(); // "SYM|TF" -> bar
   const dirtyForming = new Set();
+  const lastTickAtBySym = new Map();
 
-  function putBars(symbol, tf, rows, { refPrice = 0, touchMeta = true } = {}) {
+  function putBars(symbol, tf, rows, { refPrice = 0, touchMeta = true, fetchedAt = 0 } = {}) {
     if (!Array.isArray(rows) || !rows.length) return 0;
     const clean = canonicalizeBars(rows, tf, symbol, { refPrice, stripStaleFlatTail: false });
     if (!clean.length) return 0;
+    const fk = `${symbol}|${tf}`;
+    const cur = forming.get(fk);
+    const tail = clean[clean.length - 1];
+    const lastTickAt = lastTickAtBySym.get(symbol) || 0;
+    // Never let an older PriceHistoryAPI snapshot rewind a newer tick-driven forming candle.
+    let mergedTail = tail;
+    if (cur && tail.time === cur.time) {
+      const tickNewer = fetchedAt > 0 && lastTickAt >= fetchedAt;
+      const hi = Math.max(cur.high, tail.high, tickNewer ? cur.close : tail.close);
+      const lo = Math.min(cur.low, tail.low, tickNewer ? cur.close : tail.close);
+      mergedTail = {
+        time: tail.time,
+        open: tail.open,
+        high: hi,
+        low: lo,
+        close: tickNewer ? cur.close : tail.close,
+        volume: Math.max(Number(cur.volume || 0), Number(tail.volume || 0)),
+      };
+    }
     db.exec('BEGIN');
     try {
-      for (const b of clean) {
+      for (let i = 0; i < clean.length; i++) {
+        const b = i === clean.length - 1 ? mergedTail : clean[i];
         if (!Number.isFinite(b.time) || !Number.isFinite(b.open) || !Number.isFinite(b.high) || !Number.isFinite(b.low) || !Number.isFinite(b.close)) continue;
         if (b.low <= 0 || b.high < Math.max(b.open, b.close) || b.low > Math.min(b.open, b.close)) continue;
+        // Skip overwriting a newer live forming bar with an older bar timestamp.
+        if (cur && b.time === cur.time && cur.time > tail.time) continue;
         upsertStmt.run(symbol, tf, Math.trunc(b.time), b.open, b.high, b.low, b.close, Math.max(0, Number(b.volume || 0)));
       }
       if (touchMeta) upsertMetaStmt.run(symbol, tf, Date.now());
@@ -122,12 +145,8 @@ export function createCandleDB(dbPath = '/var/lib/noobchart-fxcm/candles.db') {
       try { db.exec('ROLLBACK'); } catch {}
       throw err;
     }
-    // Keep forming head synchronized with latest broker bar
-    const tail = clean[clean.length - 1];
-    const fk = `${symbol}|${tf}`;
-    const cur = forming.get(fk);
-    if (!cur || tail.time >= cur.time) {
-      forming.set(fk, { ...tail });
+    if (!cur || mergedTail.time > cur.time || mergedTail.time === cur.time) {
+      forming.set(fk, { ...mergedTail });
     }
     return clean.length;
   }
@@ -155,6 +174,7 @@ export function createCandleDB(dbPath = '/var/lib/noobchart-fxcm/candles.db') {
 
   function onTick(symbol, time, bid) {
     if (!(bid > 0) || !(time > 0)) return;
+    lastTickAtBySym.set(symbol, Date.now());
     for (const tf of LIVE_TFS) {
       const fk = `${symbol}|${tf}`;
       const cur = forming.get(fk);
@@ -202,6 +222,7 @@ export function createCandleDB(dbPath = '/var/lib/noobchart-fxcm/candles.db') {
           high: Math.max(last.high, cur.high),
           low: Math.min(last.low, cur.low),
           close: cur.close,
+          volume: Math.max(Number(last.volume || 0), Number(cur.volume || 0)),
         };
       } else if (cur && cur.time > rows.at(-1).time) {
         rows.push({ ...cur });

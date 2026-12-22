@@ -527,6 +527,7 @@
         }
       };
       if (Array.isArray(parsed.cells)) cleanCells(parsed.cells);
+      if (Array.isArray(parsed.charts)) cleanCells(parsed.charts);
       if (parsed.layout && Array.isArray(parsed.layout.cells)) cleanCells(parsed.layout.cells);
       return changed ? JSON.stringify(parsed) : raw;
     } catch {

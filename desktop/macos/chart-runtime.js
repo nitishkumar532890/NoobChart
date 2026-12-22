@@ -688,7 +688,8 @@
       const update=r.updateBar;
       r.updateBar=function(bar,...args){
         const last=this.bars?.at(-1);
-        const snap=bar&&(!last||bar.time!==last.time||bar.open!==last.open);
+        const fxcm=isAltare(chart);
+        const snap=bar&&(fxcm||!last||bar.time!==last.time||bar.open!==last.open);
         const result=update.call(this,bar,...args);
         if(snap&&this.bars?.at(-1)?.time===bar.time)this.syncLiveEase?.(this.bars.at(-1));
         return result;

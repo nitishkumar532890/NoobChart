@@ -712,9 +712,11 @@
         const smallNoise=isZeroVol&&cur.open>0&&Math.abs(latest.open-cur.open)/cur.open<0.005;
         const openGapOk=!smallNoise&&!(isZeroVol&&cur.open>0&&Math.abs(latest.open-cur.open)/cur.open>0.30);
         const safeOpen=openGapOk?latest.open:cur.open;
+        const keepCurHigh=(openGapOk&&cur.high===cur.open)?cur.close:cur.high;
+        const keepCurLow=(openGapOk&&cur.low===cur.open)?cur.close:cur.low;
         const corrected={...latest,open:safeOpen,close:cur.close,
-          high:Math.max(safeOpen,openGapOk?latest.high:cur.high,cur.high===cur.open?cur.close:cur.high),
-          low:Math.min(safeOpen,openGapOk?latest.low:cur.low,cur.low===cur.open?cur.close:cur.low)};
+          high:Math.max(safeOpen,openGapOk?latest.high:cur.high,keepCurHigh,cur.close),
+          low:Math.min(safeOpen,openGapOk?latest.low:cur.low,keepCurLow,cur.close)};
         const memo=barMemo.get(key+':0');
         if(memo)rememberMemo(key+':0',cleanBars(memo.rows.concat(bars),tf,symbol),memo.complete);
         updateTail(key,corrected);
@@ -749,9 +751,11 @@
         const smallNoise=isZeroVol&&cur.open>0&&Math.abs(latest.open-cur.open)/cur.open<0.005;
         const openGapOk=!smallNoise&&!(isZeroVol&&cur.open>0&&Math.abs(latest.open-cur.open)/cur.open>0.30);
         const safeOpen=openGapOk?latest.open:cur.open;
+        const keepCurHigh=(openGapOk&&cur.high===cur.open)?cur.close:cur.high;
+        const keepCurLow=(openGapOk&&cur.low===cur.open)?cur.close:cur.low;
         const corrected={...latest,open:safeOpen,close:cur.close,
-          high:Math.max(safeOpen,openGapOk?latest.high:cur.high,cur.high===cur.open?cur.close:cur.high),
-          low:Math.min(safeOpen,openGapOk?latest.low:cur.low,cur.low===cur.open?cur.close:cur.low)};
+          high:Math.max(safeOpen,openGapOk?latest.high:cur.high,keepCurHigh,cur.close),
+          low:Math.min(safeOpen,openGapOk?latest.low:cur.low,keepCurLow,cur.close)};
         const memo=barMemo.get(key+':0');
         if(memo)rememberMemo(key+':0',cleanBars(memo.rows.concat(bars),spec.canonical,symbol),memo.complete);
         updateTail(key,corrected);
@@ -1057,9 +1061,17 @@
     if(isOpenEnd&&last&&!tailIsStaleCliff){
       staleHealTries.delete(key);
       const sameLast=prev&&(tf==='M'||tf==='W'||tf==='D'?brokerBarKey(prev.time,tf)===brokerBarKey(last.time,tf):prev.time===last.time);
-      if(sameLast&&(tickArrivedDuringFetch||prev.partial&&last.partial||tf==='M'&&keyEmitAt.has(key))){
-        const close=tickArrivedDuringFetch?prev.close:liveQ&&Date.now()-liveQ.time<12000?liveQ.bid:prev.close;
-        rows[rows.length-1]={...last,open:prev.partial&&last.partial?prev.open:last.open,high:Math.max(last.high,prev.high,close),low:Math.min(last.low,prev.low,close),close};
+      const qFresh=Boolean(liveQ&&liveQ.ticker===symbol&&liveQ.bid>0&&Date.now()-liveQ.time<8000);
+      if(sameLast&&(tickArrivedDuringFetch||prev.partial&&last.partial||tf==='M'&&keyEmitAt.has(key)||qFresh)){
+        const close=tickArrivedDuringFetch?prev.close:qFresh?liveQ.bid:last.close;
+        rows[rows.length-1]={
+          ...last,
+          open:prev.partial&&last.partial?prev.open:last.open,
+          high:Math.max(last.high,prev.high,close),
+          low:Math.min(last.low,prev.low,close),
+          close,
+          volume:Math.max(Number(last.volume||0),Number(prev.volume||0)),
+        };
       }
       if(!prev||prev.time<=last.time||!tickArrivedDuringFetch)updateTail(key,rows.at(-1));
       else if(tf==='M'||tf==='W'||tf==='D'||prev.time-last.time===tfStepMs(tf))updateTail(key,prev);
@@ -1399,7 +1411,15 @@
           const cur=heads.get(key);
           if(cur&&bar.time<cur.time)continue;
           const q=quotes.get(symbol);
-          if(cur&&cur.time===bar.time&&q&&Date.now()-q.time<8000&&currentPeriod(cur,tf,q.time,symbol))continue;
+          if(cur&&cur.time===bar.time&&q&&Date.now()-q.time<8000&&currentPeriod(cur,tf,q.time,symbol)){
+            const hi=Math.max(cur.high,bar.high),lo=Math.min(cur.low,bar.low),vol=Math.max(Number(cur.volume||0),Number(bar.volume||0));
+            if(hi===cur.high&&lo===cur.low&&vol===Number(cur.volume||0))continue;
+            const merged={...cur,high:hi,low:lo,volume:vol};
+            updateTail(key,merged);
+            keyEmitAt.set(key,Date.now());lastEmitAt=Date.now();
+            for(const fn of active)try{fn({...merged})}catch{}
+            continue;
+          }
           if(cur&&bar.time===cur.time&&bar.open===cur.open&&bar.high===cur.high&&bar.low===cur.low&&bar.close===cur.close)continue;
           updateTail(key,bar);
           keyEmitAt.set(key,Date.now());lastEmitAt=Date.now();

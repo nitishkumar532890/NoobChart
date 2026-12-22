@@ -210,7 +210,18 @@ async function readEntries(entries, consume, concurrency = 12) {
 }
 
 const maxBytes = 8_000_000;
-const prefix = () => `nc-account:${accountId}:`;
+function bootstrapAccountId() {
+  if (accountId) return accountId;
+  try {
+    const raw = native.getItem('noobchart_sb_auth_v1');
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw);
+    const uid = parsed?.user?.id || parsed?.currentSession?.user?.id;
+    if (typeof uid === 'string' && uid.length > 0) return uid;
+  } catch {}
+  return undefined;
+}
+const prefix = () => `nc-account:${accountId || bootstrapAccountId()}:`;
 const cacheKey = key => prefix() + key;
 
 function cache(key, contents) {
@@ -357,9 +368,11 @@ async function flush({ keepalive = false } = {}) {
       if (drawings && sendingDrawings) return;
       if (drawings) sendingDrawings = true;
       try {
+        let pendingAtSend = drawings ? native.getItem(cacheKey('pending:' + key)) : null;
         if (drawings) {
           // After a restart (or a long offline session), reconcile the server
-          // copy before pushing an entire map. A newer edit supersedes this one.
+          // copy before pushing an entire map. Re-merge and upload immediately so
+          // a refresh right after drawing never drops the upload.
           if (!drawingReadAt || Date.now()-drawingReadAt > 45000) {
             const latest = await telegramWorkspace({key},{timeoutMs:10000});
             drawingReadAt = Date.now();
@@ -367,15 +380,18 @@ async function flush({ keepalive = false } = {}) {
             if (latest.found && typeof latest.contents === 'string') {
               const merged = mergeDrawingsMapJson(contents,latest.contents);
               if (merged !== contents) {
-                scopedStorage.setItem(key,merged);
+                values.set(key, merged);
+                cache(key, merged);
+                pending.set(key, merged);
+                contents = merged;
+                pendingAtSend = JSON.stringify(merged);
+                try { native.setItem(cacheKey('pending:' + key), pendingAtSend); } catch {}
                 drawingChanged();
-                return;
               }
             }
           }
           if (pending.get(key) !== contents) return;
         }
-        const pendingAtSend = drawings ? native.getItem(cacheKey('pending:' + key)) : null;
         const payload = drawings && pendingAtSend && contents
           ? mergeDrawingsMapJson(contents,JSON.parse(pendingAtSend)) : contents;
         await telegramWorkspace({ key }, {
@@ -568,11 +584,23 @@ export const scopedStorage = {
   get length() { return native.length; },
   key(index) { return native.key(index); },
   getItem(key) {
-    if (!accountId || !keys.has(key)) return native.getItem(key);
-    return values.has(key) ? values.get(key) : native.getItem(cacheKey(key));
+    const uid = accountId || bootstrapAccountId();
+    if (!uid || !keys.has(key)) return native.getItem(key);
+    if (accountId && values.has(key)) return values.get(key);
+    return native.getItem(`nc-account:${uid}:` + key);
   },
   setItem(key, value) {
-    if (!accountId || !keys.has(key)) return native.setItem(key, value);
+    const uid = accountId || bootstrapAccountId();
+    if (!uid || !keys.has(key)) return native.setItem(key, value);
+    if (!accountId) {
+      const k = `nc-account:${uid}:` + key;
+      const cur = native.getItem(k);
+      const contents = worker2 && key === DRAWINGS ? mergeDrawingsMapJson(cur, String(value)) : String(value);
+      if (cur === contents) return;
+      native.setItem(k, contents);
+      if (BASE_CLOUD_KEYS.has(key)) try { native.setItem(`nc-account:${uid}:pending:` + key, JSON.stringify(contents)); } catch {}
+      return;
+    }
     const contents = worker2 && key === DRAWINGS
       ? mergeDrawingsMapJson(this.getItem(key),String(value)) : String(value);
     if (this.getItem(key) === contents) return;
