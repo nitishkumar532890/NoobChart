@@ -58,7 +58,7 @@ test('resolveFeedEndpoint supports any HTTPS host or localhost and rejects insec
   assert.equal(resolveFeedEndpoint('http://127.0.0.1:8080/api/fxcm/market'), 'http://127.0.0.1:8080/api/fxcm/market');
   assert.equal(
     resolveFeedEndpoint('http://evil.example/api'),
-    'https://noobchart-fxcm.go.altare.global/api/fxcm/market'
+    'https://20.219.188.206.nip.io/api/fxcm/market'
   );
   // Equities are not treated as stale overnight and keep flat closing bars intact.
   const eqRow = [{ time: Date.UTC(2026, 11, 18, 20, 57), open: 148, high: 149, low: 148, close: 148.57, volume: 0 },
@@ -101,6 +101,7 @@ test('healStaleLiveTail cascades 60m -> stale 15m -> live 5m with dynamic gap li
   assert.equal(healed.at(-1).time, Date.UTC(2026, 11, 22, 10, 0));
   assert.equal(healed.at(-1).open, 82.48);
   assert.equal(healed.at(-1).close, 82.74);
+  assert.equal(describeFeedHost('https://20.219.188.206.nip.io/api/fxcm/market'), 'Azure Central India');
   assert.equal(describeFeedHost('https://noobchart-fxcm.go.altare.global/api/fxcm/market'), 'Altare Amsterdam');
   assert.equal(describeFeedHost('http://127.0.0.1:8080/api/fxcm/market'), 'Localhost');
   assert.equal(describeFeedHost('https://fxcm-eu.my-vps.net/api/fxcm/market'), 'fxcm-eu.my-vps.net');

@@ -400,7 +400,7 @@ export async function healStaleLiveTail(bars, tf, symbol, fetchLower, { now = Da
   return changed ? cur : bars;
 }
 
-export function resolveFeedEndpoint(raw, fallback = 'https://noobchart-fxcm.go.altare.global/api/fxcm/market') {
+export function resolveFeedEndpoint(raw, fallback = 'https://20.219.188.206.nip.io/api/fxcm/market') {
   const candidate = String(raw || '').trim();
   if (!candidate) return fallback;
   try {
@@ -416,6 +416,7 @@ export function describeFeedHost(rawEndpoint) {
   try {
     const host = new URL(String(rawEndpoint || '')).hostname.toLowerCase();
     if (!host) return 'FXCM Cloud';
+    if (host === '20.219.188.206.nip.io') return 'Azure Central India';
     if (host.endsWith('altare.global')) return 'Altare Amsterdam';
     if (host === '127.0.0.1' || host === 'localhost') return 'Localhost';
     return host;

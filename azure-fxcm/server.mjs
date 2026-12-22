@@ -1,0 +1,463 @@
+// NoobChart Azure FXCM API Server (ForexConnect C++ Ingestor + SQLite WAL Candle DB).
+// Serves /api/fxcm/market (100% compatible with desktop/fxcm-feed.mjs) and /api/fxcm/stream (SSE).
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { createServer } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
+import { createCandleDB } from './candle-db.mjs';
+import { canonicalizeBars, isLiveTailStale } from './canonical-bars.mjs';
+import { calendarHistory } from './calendar-history.mjs';
+
+const FEED_KEY = String(process.env.FEED_KEY || '').trim();
+if (!FEED_KEY || FEED_KEY.length < 32) {
+  throw new Error('Missing or weak FEED_KEY');
+}
+const AUTH_BUF = Buffer.from('Bearer ' + FEED_KEY);
+const INGESTOR_BIN = process.env.INGESTOR_BIN || '/opt/noobchart-fxcm/fxcm_ingestor';
+const DB_PATH = process.env.CANDLE_DB_PATH || '/var/lib/noobchart-fxcm/candles.db';
+const PORT = Number(process.env.PORT || 8080);
+
+const STEPS = { '1': 1, '2': 2, '3': 3, '5': 5, '15': 15, '30': 30, '60': 60, '120': 120, '240': 240, D: 1440, W: 10080, M: 43200 };
+const WARM_SYMBOLS = ['XAUUSD', 'USOIL', 'UKOIL', 'EURUSD', 'GBPUSD', 'USDJPY', 'NAS100', 'SPX500', 'US30', 'BTCUSD', 'ETHUSD', 'XRPUSD'];
+const WARM_TFS = ['1', '5', '15', '30', '60', '120', '240', 'D', 'W', 'M'];
+
+const db = createCandleDB(DB_PATH);
+const symbols = new Map();
+const quotes = new Map();
+const liveRings = new Map();
+const requests = new Map();
+const pendingQueue = [];
+const inflightRemote = new Map();
+const sseClients = new Set();
+
+let child = null;
+let phase = 'connecting';
+let seq = 0;
+let reqSeq = 0;
+let closing = false;
+let failures = 0;
+let retryTimer = null;
+let warmTimer = null;
+let warmList = [];
+let warmRunning = false;
+let lastPushAt = 0;
+let ingestorRestarts = 0;
+const bgRefreshSet = new Set();
+
+const normKey = (s) => String(s || '').replaceAll('/', '').toUpperCase();
+
+function pushTick(ticker, time, bid, ask) {
+  const prev = quotes.get(ticker);
+  if (prev && (time < prev.time || (time === prev.time && bid === prev.bid && ask === prev.ask))) return;
+  const tick = { ticker, time, bid, ask, seq: ++seq };
+  quotes.set(ticker, tick);
+  lastPushAt = Date.now();
+  db.onTick(ticker, time, bid);
+  let ring = liveRings.get(ticker);
+  if (!ring) {
+    ring = [];
+    liveRings.set(ticker, ring);
+  }
+  ring.push(tick);
+  if (ring.length > 240) ring.splice(0, ring.length - 180);
+  if (sseClients.size) {
+    const payload = `event: tick\ndata: ${JSON.stringify(tick)}\n\n`;
+    for (const res of sseClients) {
+      try { res.write(payload); } catch { sseClients.delete(res); }
+    }
+  }
+}
+
+function finishReq(id, complete = false) {
+  const job = requests.get(id);
+  if (!job) return;
+  clearTimeout(job.timer);
+  requests.delete(id);
+  const raw = complete
+    ? [...job.rows.values()].filter((b) => !job.to || b.time <= job.to).sort((a, b) => a.time - b.time)
+    : [];
+  const clean = canonicalizeBars(raw, job.tf, job.ticker, {
+    stripStaleFlatTail: job.to === 0,
+    refPrice: quotes.get(job.ticker)?.bid || 0,
+  });
+  if (clean.length) {
+    db.putBars(job.ticker, job.tf, clean, {
+      refPrice: quotes.get(job.ticker)?.bid || 0,
+      touchMeta: job.to === 0,
+    });
+  }
+  job.resolve(clean);
+  drainQueue();
+}
+
+function drainQueue() {
+  // Strictly serialize MarketDataSnapshot requests inside libForexConnect to eliminate C++ races/segfaults.
+  while (requests.size < 1 && pendingQueue.length && child && phase === 'ready') {
+    pendingQueue.shift().start();
+  }
+}
+
+function fetchRaw(ticker, tf, to = 0, maxBars = 300) {
+  const dedupeKey = `${ticker}|${tf}|${to}|${maxBars}`;
+  if (inflightRemote.has(dedupeKey)) return inflightRemote.get(dedupeKey);
+  if (!child || phase !== 'ready' || !symbols.has(ticker)) return Promise.resolve([]);
+  const jobPromise = new Promise((resolve) => {
+    const dispatch = () => {
+      const id = String(++reqSeq);
+      requests.set(id, {
+        ticker,
+        tf,
+        to,
+        rows: new Map(),
+        resolve,
+        timer: setTimeout(() => finishReq(id, false), 18_000),
+      });
+      try {
+        child.stdin.write(`bars ${symbols.get(ticker).name} ${tf} ${Math.trunc(to)} ${Math.min(1200, Math.max(1, maxBars))} ${id}\n`);
+      } catch {
+        finishReq(id, false);
+      }
+    };
+    if (requests.size >= 1) {
+      if (pendingQueue.length >= 64) {
+        resolve([]);
+        return;
+      }
+      pendingQueue.push({ start: dispatch });
+    } else {
+      dispatch();
+    }
+  }).finally(() => inflightRemote.delete(dedupeKey));
+  inflightRemote.set(dedupeKey, jobPromise);
+  return jobPromise;
+}
+
+const calRemote = calendarHistory(async (p) => {
+  const rows = await fetchRaw(p.symbol, p.tf, Number(p.to) || 0, Math.min(1200, Number(p.depth) || 300));
+  return { phase, bars: rows };
+});
+
+async function loadBars(ticker, tf, to = 0, depth = 300) {
+  const safeDepth = Math.min(2400, Math.max(1, Math.trunc(Number(depth) || 300)));
+  const baseTf = ['2', '3'].includes(tf) ? '1' : tf;
+  const mult = baseTf === tf ? 1 : Number(tf);
+  const needBase = Math.min(2400, safeDepth * mult + mult);
+  const cached = db.getBars(ticker, baseTf, to, needBase);
+  const updatedAt = db.getUpdatedAt(ticker, baseTf);
+  const isCal = ['D', 'W', 'M'].includes(baseTf);
+  const stepMs = (STEPS[baseTf] || 15) * 60_000;
+  const staleLive = !to && cached.length > 0 && isLiveTailStale(cached, baseTf, Date.now(), ticker);
+  const ageMs = Date.now() - updatedAt;
+  const ticksFlowing = lastPushAt > 0 && Date.now() - lastPushAt < 30_000;
+  const minLiveCount = Math.min(needBase, isCal ? 120 : 250);
+  const hasEnough = to > 0 ? cached.length >= Math.min(needBase, 250) : (cached.length >= minLiveCount && !staleLive);
+  const freshEnough = to > 0
+    ? hasEnough
+    : (hasEnough && ageMs < (isCal ? 90_000 : 12_000));
+  const swrEligible = !to && !freshEnough && hasEnough && ageMs < (isCal ? 600_000 : (ticksFlowing ? 180_000 : 45_000));
+
+  let baseRows = cached;
+  const refreshRemote = async () => {
+    const reqDepth = Math.min(1200, Math.max(300, needBase));
+    const pages = Math.min(2, Math.max(1, Math.ceil(needBase / reqDepth)));
+    let cursor = to;
+    const fetched = [];
+    for (let i = 0; i < pages; i++) {
+      let chunk;
+      if (isCal && i === 0) {
+        const res = await calRemote({ op: 'bars', symbol: ticker, tf: baseTf, to: cursor, depth: reqDepth }, 14_500);
+        chunk = res?.bars || [];
+      } else {
+        chunk = await fetchRaw(ticker, baseTf, cursor, reqDepth);
+      }
+      if (!chunk.length) break;
+      fetched.unshift(...chunk);
+      if (chunk.length < Math.min(250, reqDepth - 50) || (!to && i === 0 && cached.length >= needBase - 5 && !staleLive)) break;
+      const nextCursor = chunk[0].time - 1;
+      if (cursor > 0 && nextCursor >= cursor) break;
+      cursor = nextCursor;
+      if (!to && db.getBars(ticker, baseTf, 0, needBase).length >= needBase) break;
+    }
+    if (fetched.length) {
+      db.putBars(ticker, baseTf, fetched, { refPrice: quotes.get(ticker)?.bid || 0, touchMeta: !to });
+    }
+  };
+  if (swrEligible && phase === 'ready') {
+    const rk = `${ticker}|${baseTf}`;
+    if (!bgRefreshSet.has(rk) && pendingQueue.length < 8) {
+      bgRefreshSet.add(rk);
+      void refreshRemote().catch(() => {}).finally(() => bgRefreshSet.delete(rk));
+    }
+  } else if (!freshEnough && phase === 'ready') {
+    await refreshRemote();
+    baseRows = db.getBars(ticker, baseTf, to, needBase);
+  }
+  if (!baseRows.length) return [];
+  if (baseTf === tf) return baseRows.slice(-safeDepth);
+
+  // Aggregate M1 -> M2/M3 cleanly
+  const out = [];
+  const ms = STEPS[tf] * 60_000;
+  for (const b of baseRows) {
+    if (to && b.time > to) continue;
+    const key = Math.floor(b.time / ms) * ms;
+    const last = out.at(-1);
+    if (last?.time === key) {
+      last.high = Math.max(last.high, b.high);
+      last.low = Math.min(last.low, b.low);
+      last.close = b.close;
+      last.volume += b.volume;
+    } else {
+      out.push({ ...b, time: key });
+    }
+  }
+  if (mult > 1 && out.length > 1 && out[0].time < baseRows[0].time) out.shift();
+  return out.slice(-safeDepth);
+}
+
+function scheduleWarm() {
+  if (warmRunning || closing || phase !== 'ready') return;
+  if (!warmList.length) {
+    warmList = [];
+    for (const tf of WARM_TFS) {
+      for (const s of WARM_SYMBOLS) {
+        if (symbols.has(s)) warmList.push([s, tf]);
+      }
+    }
+  }
+  warmRunning = true;
+  const runNext = async () => {
+    if (closing || phase !== 'ready' || !warmList.length) {
+      warmRunning = false;
+      return;
+    }
+    if (requests.size === 0 && pendingQueue.length === 0) {
+      const [s, tf] = warmList.shift();
+      try { await loadBars(s, tf, 0, tf === '1' ? 910 : 300); } catch {}
+    }
+    warmTimer = setTimeout(runNext, 450);
+    warmTimer.unref?.();
+  };
+  warmTimer = setTimeout(runNext, 1200);
+  warmTimer.unref?.();
+}
+
+function receive(line) {
+  const [type, s, ...v] = line.trim().split(' ');
+  if (type === 'connecting') phase = 'connecting';
+  if (type === 'authorized') phase = 'loading';
+  if (type === 'symbol' && /^[a-z0-9./_-]+$/i.test(s)) {
+    const ticker = normKey(s);
+    symbols.set(ticker, { ticker, name: s, digits: Math.min(10, Math.max(0, Number(v[0]) || 0)) });
+  }
+  if (type === 'ready') {
+    phase = 'ready';
+    failures = 0;
+    scheduleWarm();
+    drainQueue();
+  }
+  if (type === 'tick') {
+    const ticker = normKey(s);
+    const [ts, bid, ask] = v.map(Number);
+    if (symbols.has(ticker) && ts > 0 && ts <= Date.now() + 5000 && bid > 0 && ask >= bid) {
+      pushTick(ticker, ts, bid, ask);
+    }
+  }
+  if (type === 'bar' && requests.has(s)) {
+    const [time, open, high, low, close, volume] = v.map(Number);
+    if (time > 0 && time <= Date.now() + 5000 && open > 0 && close > 0 && low > 0 && high >= low) {
+      const hi = Math.max(high, open, close);
+      const lo = Math.min(low, open, close);
+      requests.get(s).rows.set(time, { time, open, high: hi, low: lo, close, volume: Math.max(0, volume || 0) });
+    }
+  }
+  if (type === 'end') finishReq(s, true);
+  if (type === 'disconnected' && phase === 'ready') {
+    phase = 'disconnected';
+    try { child?.stdin.end('quit\n'); } catch {}
+  }
+  if (type === 'error') {
+    console.error('[ingestor]', line);
+    phase = 'session-failed';
+  }
+}
+
+function startIngestor() {
+  if (closing || child) return;
+  phase = 'connecting';
+  symbols.clear();
+  child = spawn(INGESTOR_BIN, [], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      HOME: '/var/lib/noobchart-fxcm',
+      PATH: '/usr/bin:/bin',
+      LD_LIBRARY_PATH: '/opt/forexconnect/bin',
+      FXCM_USER: process.env.FXCM_USER || '',
+      FXCM_PASSWORD: process.env.FXCM_PASSWORD || '',
+      FXCM_URL: process.env.FXCM_URL || 'http://www.fxcorporate.com/Hosts.jsp',
+      FXCM_CONNECTION: process.env.FXCM_CONNECTION || 'Demo',
+    },
+  });
+  child.stderr?.on('data', (d) => console.error('[ingestor-stderr]', d.toString().trim().slice(0, 400)));
+  child.stdin.on('error', () => {});
+  createInterface({ input: child.stdout }).on('line', receive);
+  const proc = child;
+  proc.once('close', (code) => {
+    clearTimeout(warmTimer);
+    warmRunning = false;
+    if (child === proc) child = null;
+    for (const id of [...requests.keys()]) finishReq(id, false);
+    if (closing) return;
+    ingestorRestarts++;
+    console.error('[ingestor] exited code=', code);
+    failures++;
+    const delay = phase === 'session-failed' ? 60_000 : Math.min(120_000, 3000 * 2 ** Math.min(failures, 5));
+    retryTimer = setTimeout(startIngestor, delay);
+    retryTimer.unref?.();
+  });
+}
+
+// Keep Offers quotes alive during active market hours
+setInterval(() => {
+  if (child && phase === 'ready' && Date.now() - lastPushAt > 15_000) {
+    try { child.stdin.write('refresh\n'); } catch {}
+  }
+}, 20_000).unref();
+
+const respCache = new Map();
+const rateBuckets = new Map();
+function allowIp(ip) {
+  const now = Date.now();
+  let b = rateBuckets.get(ip);
+  if (!b || now - b.start >= 10_000) {
+    if (rateBuckets.size > 4096) {
+      for (const [k, v] of rateBuckets) if (now - v.start >= 10_000) rateBuckets.delete(k);
+    }
+    b = { start: now, count: 0 };
+    rateBuckets.set(ip, b);
+  }
+  return ++b.count <= 240;
+}
+
+const server = createServer(async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+
+  if (req.method === 'GET' && req.url === '/healthz') {
+    const dbStats = db.stats();
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify({
+      phase,
+      symbols: symbols.size,
+      dbBars: dbStats.bars,
+      formingSeries: dbStats.formingSeries,
+      inFlight: requests.size,
+      queued: pendingQueue.length,
+      ingestorRestarts,
+      ageSeconds: lastPushAt ? Math.round((Date.now() - lastPushAt) / 1000) : null,
+      memMB: Math.round(process.memoryUsage().rss / 1_048_576),
+    }));
+  }
+
+  const tok = Buffer.from(req.headers.authorization || '');
+  if (req.method !== 'GET' || tok.length !== AUTH_BUF.length || !timingSafeEqual(tok, AUTH_BUF)) {
+    res.writeHead(403, { 'Content-Type': 'application/json' });
+    return res.end('{}');
+  }
+  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown').split(',')[0].trim();
+  if (!allowIp(ip)) {
+    res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '2' });
+    return res.end('{"phase":"rate-limited"}');
+  }
+
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === '/api/fxcm/stream') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+      res.write(': connected\n\n');
+      sseClients.add(res);
+      req.on('close', () => sseClients.delete(res));
+      return;
+    }
+    if (url.pathname !== '/api/fxcm/market' || url.search.length > 1000) throw new Error('bad-path');
+    res.setHeader('Content-Type', 'application/json');
+    const args = Object.fromEntries(url.searchParams);
+    if (!['symbols', 'ticks', 'bars'].includes(args.op)) throw new Error('bad-op');
+
+    if (args.op === 'symbols') {
+      const body = JSON.stringify({ phase, count: symbols.size, symbols: [...symbols.values()] });
+      return res.end(body);
+    }
+    if (args.op === 'ticks') {
+      const wanted = new Set(String(args.symbol || '').split(',').slice(0, 24).map((x) => x.trim().toUpperCase()).filter(Boolean));
+      const since = Math.max(0, Number(args.since) || 0);
+      const cutoff = Date.now() - 60_000;
+      const ticks = [];
+      for (const t of wanted) {
+        const ring = liveRings.get(t);
+        if (!ring) continue;
+        for (let i = ring.length - 1; i >= 0; i--) {
+          const q = ring[i];
+          if (q.seq <= since || q.time <= cutoff) break;
+          ticks.push(q);
+        }
+      }
+      ticks.sort((a, b) => a.seq - b.seq);
+      return res.end(JSON.stringify({
+        phase,
+        count: symbols.size,
+        seq,
+        quotes: [...wanted].map((t) => quotes.get(t)).filter(Boolean),
+        ticks,
+      }));
+    }
+
+    const ticker = String(args.symbol || '').toUpperCase();
+    const tf = String(args.tf || '15');
+    if (!Object.hasOwn(STEPS, tf) || !/^[A-Z0-9._-]{1,48}$/.test(ticker)) throw new Error('bad-args');
+    const to = Math.max(0, Math.min(Date.now(), Math.trunc(Number(args.to) || 0)));
+    const depth = Math.min(2400, Math.max(1, Math.trunc(Number(args.depth) || 300)));
+    const cKey = `${ticker}|${tf}|${to}|${depth}`;
+    const hit = respCache.get(cKey);
+    const wantsGz = /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+    if (hit && Date.now() < hit.exp) {
+      if (wantsGz && hit.gz) { res.setHeader('Content-Encoding', 'gzip'); return res.end(hit.gz); }
+      return res.end(hit.body);
+    }
+    const bars = await loadBars(ticker, tf, to, depth);
+    const body = JSON.stringify({ phase, count: symbols.size, bars });
+    const gz = body.length > 1500 ? gzipSync(body, { level: 1 }) : null;
+    if (bars.length && phase === 'ready') {
+      const ttl = to > 0 && to < Date.now() - 86_400_000 ? 600_000 : 1500;
+      respCache.delete(cKey);
+      respCache.set(cKey, { body, gz, exp: Date.now() + ttl });
+      if (respCache.size > 256) respCache.delete(respCache.keys().next().value);
+    }
+    if (wantsGz && gz) { res.setHeader('Content-Encoding', 'gzip'); return res.end(gz); }
+    return res.end(body);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    return res.end('{}');
+  }
+});
+
+server.keepAliveTimeout = 65_000;
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`[noobchart-fxcm] listening on 127.0.0.1:${PORT}`);
+  startIngestor();
+});
+
+const shutdown = () => {
+  closing = true;
+  clearTimeout(retryTimer);
+  clearTimeout(warmTimer);
+  try { child?.stdin.end('quit\n'); } catch {}
+  db.close();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1500).unref();
+};
+process.once('SIGTERM', shutdown);
+process.once('SIGINT', shutdown);

@@ -2,7 +2,7 @@
   if (!window.__NC_DESKTOP__ || !location.pathname.startsWith('/chart') || window.__w2fx) return;
   window.__w2fx=true;
   let sharedBackendState=[
-    {id:'fxcm',label:'FXCM',source:'Local Mac',phase:'connecting'},
+    {id:'fxcm',label:'FXCM',source:'Azure Central India',phase:'connecting'},
   ];
   function mountBackend(cfg){
   const tierCfg=()=>window.__ncDeviceTier?.config||null;

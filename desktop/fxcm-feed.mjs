@@ -3,7 +3,6 @@ import {monthIndex} from './fxcm/altare-months.mjs';
 import {calendarHistory,monthlyPreview} from './fxcm/calendar-history.mjs';
 import {historyReader} from './fxcm/history-reader.mjs';
 import {historyStore} from './fxcm/history-store.mjs';
-import {createLocalTransport} from './fxcm/local-transport.mjs';
 import {
   TF_MINUTES,
   tfStepMs,
@@ -25,24 +24,23 @@ import {homedir} from 'node:os';
 
 export { isPhantomWeekendStub };
 
-// Local Mac FXCM transport is the default (zero Altare dependency). An explicit
-// NC_FXCM_FEED_URL env var may still override it for testing or custom private hosts.
+// Azure Central India ForexConnect C++ + SQLite WAL VPS is the default backend.
+// An explicit NC_FXCM_FEED_URL env var may still override it for testing or custom private hosts.
+const DEFAULT_AZURE_ENDPOINT='https://20.219.188.206.nip.io/api/fxcm/market';
 const customEndpoint=String(process.env.NC_FXCM_FEED_URL||'').trim();
-const endpoint=customEndpoint?resolveFeedEndpoint(customEndpoint,''):'';
+const endpoint=resolveFeedEndpoint(customEndpoint,DEFAULT_AZURE_ENDPOINT);
 const fxcmDir=join(homedir(),'Library/Application Support/NoobChart-Worker2/FXCM');
-const keyPath=join(fxcmDir,'cloud.key');
-const localMetaPath=join(fxcmDir,'local.symbols-v1');
+const keyPath=join(fxcmDir,'azure.key');
+const metaPath=join(fxcmDir,'azure.symbols-v1');
 
 function sanitizeAndSortBars(rows, tf = '', symbol = '') {
   return canonicalizeBars(rows, tf, symbol);
 }
 
-// The WebView receives only quotes and bars. FXCM Keychain credentials stay inside FXSession.
+// The WebView receives only quotes and bars. FXCM credentials stay strictly on the Azure VPS.
 export function createFeed(enabled=false) {
-  const useRemote=Boolean(endpoint);
   let key='';
-  if(enabled&&useRemote)try{key=readFileSync(keyPath,'utf8').trim()}catch{}
-  const local=useRemote?null:createLocalTransport(enabled,{fxcmDir});
+  if(enabled)try{key=readFileSync(keyPath,'utf8').trim()}catch{}
   const pending=new Map(), lastQuotes=new Map(), lastGoodLive=new Map();
   const rememberGoodLive=(symbol,tf,bars)=>{
     if(!Array.isArray(bars)||bars.length<20||isLiveTailStale(bars,tf,Date.now(),symbol))return;
@@ -96,24 +94,6 @@ export function createFeed(enabled=false) {
     }else s.err++;
   }
   async function page(p,timeout=9500){
-    if(!useRemote){
-      if(!enabled)return {phase:'offline'};
-      if(!['symbols','ticks','bars'].includes(p.op))return {phase:'invalid'};
-      const t0=Date.now();
-      try{
-        const d=await local.query(p);
-        if(p.op==='bars'&&d?.phase==='ready'&&Array.isArray(d.bars)){
-          const origLen=d.bars.length, origFirst=d.bars[0]?.time;
-          const q=lastQuotes.get(p.symbol);
-          d.bars=canonicalizeBars(d.bars,p.tf,p.symbol,{refPrice:q?.bid||0});
-          if(!d.bars.length&&origLen>0&&origLen<=2&&Number.isFinite(origFirst))d.droppedStubTime=origFirst;
-        }
-        note('fxcm',p.op,Date.now()-t0,d);
-        return d;
-      }catch{
-        const d={phase:'offline'};note('fxcm',p.op,Date.now()-t0,d);return d;
-      }
-    }
     if(!/^[a-f0-9]{64}$/.test(key))return {phase:enabled?'unpaired':'offline'};
     if(!['symbols','ticks','bars'].includes(p.op))return {phase:'invalid'};
     const params=new URLSearchParams();
@@ -144,7 +124,7 @@ export function createFeed(enabled=false) {
     pending.set(url,request);
     return request;
   }
-  const hasFeed=()=>useRemote?/^[a-f0-9]{64}$/.test(key):Boolean(enabled&&local?.isAvailable?.());
+  const hasFeed=()=>enabled&&/^[a-f0-9]{64}$/.test(key);
   const store=historyStore(dirname(keyPath));
   const history=historyReader(calendarHistory(page,{store}),{store});
   const charts=recentCharts(paired,Date.now,true,sym=>lastQuotes.get(sym)?.bid||0,(sym,tf,from,end,lim)=>history.readForward(sym,tf,from,end,lim));
@@ -152,14 +132,13 @@ export function createFeed(enabled=false) {
     if(!hasFeed())return Promise.resolve({phase:enabled?'unpaired':'offline'});
     return history.page(p,timeout);
   }
-  const metaPath=useRemote?keyPath+'.symbols-v29':localMetaPath;
   let meta;
   const backends=()=>[
     {
       id:'fxcm',
       label:'FXCM',
-      source:useRemote?describeFeedHost(endpoint):'Local Mac',
-      phase:useRemote?(/^[a-f0-9]{64}$/.test(key)?'ready':'unpaired'):(local?.getPhase?.()||'offline'),
+      source:describeFeedHost(endpoint),
+      phase:/^[a-f0-9]{64}$/.test(key)?'ready':'unpaired',
     },
   ];
   async function healLive(bars,tf,symbol,limit){
@@ -195,7 +174,7 @@ export function createFeed(enabled=false) {
     return {...result,bars:[...result.bars.slice(0,-1),bar]};
   }
   async function request(p){
-    if(p.op==='backends')return {phase:hasFeed()?(useRemote?'ready':local.getPhase()):'offline',backends:backends()};
+    if(p.op==='backends')return {phase:hasFeed()?'ready':'offline',backends:backends()};
     // Speculative requests share foreground work, but never change the saved chart.
     if(p.op==='warm'&&Object.hasOwn(TF_MINUTES,p.tf)&&/^[A-Z0-9._-]{1,48}$/.test(p.symbol))
       return charts.query({op:'bars',symbol:p.symbol,tf:p.tf,to:0,limit:300,warm:true});
@@ -209,7 +188,7 @@ export function createFeed(enabled=false) {
       if(!snap.length||isLiveTailStale(snap,p.tf,Date.now(),p.symbol))return {bars:[]};
       return {bars:snap};
     }
-    if(p.op==='symbols'&&hasFeed()&&meta&&Date.now()-meta.at<86400000&&(useRemote||local?.getPhase?.()==='ready'))return {...meta.data,backends:backends()};
+    if(p.op==='symbols'&&hasFeed()&&meta&&Date.now()-meta.at<86400000)return {...meta.data,backends:backends()};
     if(p.op==='bars'&&!Number(p.to)&&!Number(p.from)&&meta&&
         Object.hasOwn(TF_MINUTES,p.tf)&&meta.data.symbols.some(s=>s.ticker===p.symbol)&&
         (meta.symbol!==p.symbol||meta.tf!==p.tf)&&Number(p.limit||300)>=100){
@@ -256,17 +235,15 @@ export function createFeed(enabled=false) {
       try{writeFileSync(metaPath,JSON.stringify(meta),{mode:0o600})}catch{}
     });
     const symbol=meta?.symbol||'XAUUSD',active=meta?.tf||'1';
-    if(useRemote){
-      void charts.query({op:'bars',symbol,tf:active,to:0});
-      void (async()=>{
-        for(const tf of ['1','5','15']){
-          if(!hasFeed()||meta?.symbol&&meta.symbol!==symbol)break;
-          if(tf!==active)await charts.query({op:'bars',symbol,tf,to:0});
-        }
-      })().catch(()=>{});
-    }
+    void charts.query({op:'bars',symbol,tf:active,to:0});
+    void (async()=>{
+      for(const tf of ['1','5','15']){
+        if(!hasFeed()||meta?.symbol&&meta.symbol!==symbol)break;
+        if(tf!==active)await charts.query({op:'bars',symbol,tf,to:0});
+      }
+    })().catch(()=>{});
   }
-  return {query,status:()=>({backends:backends(),telemetry}),close(){key='';local?.close?.();pending.clear();lastQuotes.clear();lastGoodLive.clear();fgQueue.length=0;bgQueue.length=0;history.close();charts.close()}};
+  return {query,status:()=>({backends:backends(),telemetry}),close(){key='';pending.clear();lastQuotes.clear();lastGoodLive.clear();fgQueue.length=0;bgQueue.length=0;history.close();charts.close()}};
 }
 
 // Per-engine cache shared by app windows. No session keys or quotes on disk.
