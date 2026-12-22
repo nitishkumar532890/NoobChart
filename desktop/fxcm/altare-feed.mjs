@@ -290,6 +290,15 @@ export function createFeed(enabled=false) {
    // daily window that only expires on a new trading day or reconnect.
    const daily=p.tf==='M'&&!to?monthSource(ticker):null;
    let rows=await page(ticker,base,to,depth*mult+mult-1,true);
+   // FXCM Demo randomly routes CFD commodities/indices (USOIL, UKOIL, NAS100) to a
+   // stale rollover node on to=0; rescue with alternate end cursors before returning.
+   if(!to&&!['D','W','M'].includes(p.tf)&&isLiveTailStale(rows,base,Date.now(),ticker)&&requests.size<9){
+     for(const offMs of [1500,65000,185000]){
+       const alt=await page(ticker,base,Date.now()-offMs,depth*mult+mult-1,true);
+       if(alt.length>=20&&!isLiveTailStale(alt,base,Date.now(),ticker)){rows=alt;break;}
+       if(alt.length>0&&(alt.at(-1).time>(rows.at(-1)?.time||0)))rows=alt;
+     }
+   }
    // Fetch with the exact raw cursor, then aggregate once across page boundaries.
    // This shares the M1 cache with M2/M3 and avoids truncating a candle at a seam.
    if(base!==p.tf&&rows.length){

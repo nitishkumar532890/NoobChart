@@ -6,7 +6,7 @@
   ];
   function mountBackend(cfg){
   const tierCfg=()=>window.__ncDeviceTier?.config||null;
-  const inflightBars=new Map();
+  const inflightBars=new Map(),opening=new Map();
   const rawCall=(op,p={})=>window.__ncNativeCall('fxcm',{op,...p},20000);
   const call=(op,p={})=>{
     if(op!=='bars')return rawCall(op,p);
@@ -324,6 +324,66 @@
     const d=new Date(ms),dow=d.getUTCDay(),hr=d.getUTCHours(),min=d.getUTCMinutes();
     return (dow===5&&hr>=22)||dow===6||(dow===0&&(hr<21||(hr===21&&min<55)));
   }
+  function isCryptoTicker(symbol=''){
+    return /^(BTC|ETH|LTC|SOL|XRP|BCH|ADA|DOT|LINK|AVAX|DOGE|BNB|UNI|XLM|MATIC)/i.test(String(symbol||''));
+  }
+  function missedWeekdayTradingMs(prevMs,nextMs){
+    if(!Number.isFinite(prevMs)||!Number.isFinite(nextMs)||nextMs<=prevMs)return 0;
+    let t=prevMs,missed=0;
+    const cap=Math.min(nextMs,prevMs+14*86400000),STEP=900000;
+    while(t<cap){
+      const chunkEnd=Math.min(cap,t+STEP),d=new Date(t),dow=d.getUTCDay(),mod=d.getUTCHours()*60+d.getUTCMinutes();
+      const wknd=(dow===5&&mod>=1305)||dow===6||(dow===0&&mod<1380);
+      const roll=dow>=1&&dow<=4&&mod>=1305&&mod<1385;
+      if(!wknd&&!roll)missed+=chunkEnd-t;
+      t=chunkEnd;
+    }
+    return missed;
+  }
+  function hasMissingTradingGap(prevMs,nextMs,tf,symbol=''){
+    if(!Number.isFinite(prevMs)||!Number.isFinite(nextMs)||nextMs<=prevMs)return false;
+    const tfStr=String(tf||'');
+    if(['D','W','M'].includes(tfStr)||isEquityTicker(symbol))return false;
+    const step=tfStepMs(tfStr);
+    const missed=isCryptoTicker(symbol)?(nextMs-prevMs):missedWeekdayTradingMs(prevMs,nextMs);
+    return missed>Math.max(step*6,1800000);
+  }
+  const staleHealTimers=new Map(),staleHealTries=new Map();
+  function scheduleStaleHeal(symbol,tf){
+    const key=symbol+':'+tf;
+    if(staleHealTimers.has(key)||!subs.has(key)||isAnyCellReplaying())return;
+    const tries=staleHealTries.get(key)||0;
+    if(tries>=8)return;
+    staleHealTries.set(key,tries+1);
+    const delay=Math.min(6000,1500+tries*750);
+    const tid=setTimeout(async()=>{
+      staleHealTimers.delete(key);
+      if(!subs.has(key)||isAnyCellReplaying())return;
+      try{
+        const res=await call('bars',{symbol,tf,to:'0',limit:'300'});
+        if(!subs.has(key))return;
+        const fresh=cleanBars(res?.bars||[],tf,symbol);
+        const tail=fresh.at(-1);
+        if(fresh.length>=20&&tail&&!hasMissingTradingGap(tail.time,Date.now(),tf,symbol)){
+          staleHealTries.delete(key);
+          rememberMemo(symbol+':'+tf+':0',fresh,false);
+          updateTail(key,tail);
+          liveReady.add(key);
+          for(const {chart} of workspace?.cells?.()||[]){
+            const o=chart?.orchestrator;
+            if(chart?.market?.symbol!==cfg.prefix+symbol||tfName(chart.market.timeframe)!==tf||chart.replay?.state?.active||!o?.setBarSeries)continue;
+            o.setBarSeries(fresh,{preserveView:false});
+            o.notifySessionsBars?.('history');
+          }
+          const active=subs.get(key);
+          if(active)for(const fn of active)try{fn({...tail})}catch{}
+          return;
+        }
+      }catch{}
+      if(subs.has(key))scheduleStaleHeal(symbol,tf);
+    },delay);
+    staleHealTimers.set(key,tid);
+  }
   function cleanBars(rows,tf='',symbol=''){
     if(!Array.isArray(rows)||!rows.length)return [];
     const tfStr=String(tf||'');
@@ -345,7 +405,8 @@
         continue;
       }
       // Strip flat zero-volume echo stubs inheriting a dropped spike close (e.g. USOIL 30m 81.850).
-      if(isIntraday&&isFlatZeroVolBar(b)&&poisonedCloses.has(b.close))continue;
+      if((isIntraday||tfStr==='D')&&isFlatZeroVolBar(b)&&poisonedCloses.has(b.close))continue;
+      poisonedCloses.clear();
       out.push(b);
     }
     while(out.length>0&&isPhantomStub(out[out.length-1]))out.pop();
@@ -465,7 +526,8 @@
     const live=phase==='ready'&&q&&Math.abs(now-q.time)<15000;
     // The hosted chart treats all BTC pairs as 24/7. FXCM trades crypto CFDs in sessions.
     const closed=enabled&&!live&&['closed','holiday','pre','post'].includes(marketState(ticker,now));
-    const state=!enabled?'':phase!=='ready'?'Feed offline':closed?'Market Closed':q&&now-q.time>60000?'Delayed quote — live ticks stalled':'';
+    const partial=enabled&&heads.get(ticker+':'+tfName(c.market.timeframe))?.partial;
+    const state=!enabled?'':phase!=='ready'?'Feed offline':closed?'Market Closed':q&&now-q.time>60000?'Delayed quote — live ticks stalled':partial?'Incomplete FXCM history · live bids only for the missing period':'';
     if(!state||(closed&&icon.dataset.status==='closed')){
       if(alt){alt.remove();icon.style.removeProperty('display')}
       return;
@@ -728,7 +790,16 @@
     void call('bars',{symbol,tf,to:'0',limit:reqLimit}).then(res=>{
       if(rolling.get(key)!==ctx||subs.get(key)!==set)return;
       const rows=cleanBars(res?.bars,tf,symbol),last=rows.at(-1),prev=heads.get(key),tick=ctx.tick;
-      if(!last||!prev||last.time<=prev.time||!currentPeriod(last,tf,tick.time,symbol))return;
+      if(!last||!prev)return;
+      if(last.time<=prev.time||!currentPeriod(last,tf,tick.time,symbol)){
+        if(hasMissingTradingGap(prev.time,tick.time,tf,symbol)){scheduleStaleHeal(symbol,tf);return;}
+        const observed=observedBar(symbol,tf,tick,prev);
+        if(!observed||last.time!==prev.time||res.phase!=='ready')return;
+        updateTail(key,observed);
+        delivered.set(key,tick.seq);keyEmitAt.set(key,Date.now());lastEmitAt=Date.now();
+        for(const fn of set)try{fn({...observed})}catch{}
+        return;
+      }
       if(isOutlierFlatBar(last,prev.close))return;
       const closed=rows.find(b=>b.time===prev.time);
       if(closed&&['open','high','low','close'].some(k=>closed[k]!==prev[k])){
@@ -751,6 +822,18 @@
       if(rolling.get(key)===ctx){rolling.delete(key);retryAfter.set(key,Date.now()+150)}
     });
   }
+  // On a delayed FXCM archive start at the first OBSERVED live bid.
+  // Never stretch Friday's close through the weekend or invent missing bars.
+  function observedBar(symbol,tf,q,prev){
+    const now=Date.now();
+    if(!cfg.primary||!prev||!q||!Number.isFinite(q.bid)||q.bid<=0||q.ticker!==symbol||
+        !(q.time<=now+1000&&now-q.time<12000)||!nativeTfSet.has(tf)||tf==='M'||
+        ['closed','holiday','pre','post'].includes(marketState(symbol,q.time)))return;
+    const step=tfStepMs(tf),t=nyTradingMs(q.time),off=t-q.time;
+    const start=tf==='W'?(fxcmWeekIdx(q.time)*7+3)*86400000-off:Math.floor(t/step)*step-off;
+    if(start<=prev.time||start>q.time||currentPeriod(prev,tf,q.time,symbol))return;
+    return {time:start,open:q.bid,high:q.bid,low:q.bid,close:q.bid,volume:0,partial:true};
+  }
   function push(q,backlog=false){
     if(!Number.isFinite(q.bid)||q.bid<=0||q.time>Date.now()+10000||Date.now()-q.time>60000)return;
     for(const [key,set] of subs){
@@ -770,6 +853,9 @@
       if(!sameBar){
         const now=Date.now();
         if(q.time<=prev.time||q.time>now+1000||now-q.time>=15000)continue;
+        // Never stitch floating live candles across a missing multi-hour/day weekday history cliff
+        // (e.g. FXCM USOIL 1m returning Dec 18 21:44 then live Tue Dec 22 11:01 tick).
+        if(hasMissingTradingGap(prev.time,q.time,tf,symbol)){scheduleStaleHeal(symbol,tf);continue;}
         if(!spec.native){
           const openMarket=!['closed','holiday'].includes(marketState(symbol,q.time));
           if(!openMarket)continue;
@@ -887,7 +973,18 @@
     const payload={symbol,tf,to:String(toNum),limit:String(sentLimit)};
     if(fromNum>0)payload.from=String(fromNum);
     if(anchor==='from')payload.anchor='from';
-    const res=await call('bars',payload);
+    if(liveTail&&cfg.primary){
+      opening.set(symbol,(opening.get(symbol)||0)+1);
+      if(!busy&&Date.now()-(quotes.get(symbol)?.time||0)>3000)schedule(0);
+    }
+    let res;
+    try{res=await call('bars',payload)}
+    finally{
+      if(liveTail&&cfg.primary){
+        const left=opening.get(symbol)-1;
+        if(left)opening.set(symbol,left);else opening.delete(symbol);
+      }
+    }
     if(res?.phase&&res.phase!=='ready'){phase=res.phase;attach();}
     let rows=cleanBars(res?.bars||[],tf,symbol);
     const liveQ=quotes.get(symbol);
@@ -895,20 +992,44 @@
       rows=rows.filter(b=>!isOutlierFlatBar(b,liveQ.bid));
     }
     if(tf==='M'&&rows.length)rows=await repairMonthlyGaps(symbol,rows);
+    let tailIsStaleCliff=false;
+    if(isOpenEnd&&rows.length&&cfg.primary&&liveQ?.ticker===symbol&&liveQ.bid>0&&
+       liveQ.time<=Date.now()+1000&&Date.now()-liveQ.time<12000){
+      const tail=rows.at(-1);
+      if(currentPeriod(tail,tf,liveQ.time,symbol)){
+        rows[rows.length-1]={...tail,high:Math.max(tail.high,liveQ.bid),low:Math.min(tail.low,liveQ.bid),close:liveQ.bid};
+      }else if(hasMissingTradingGap(tail.time,liveQ.time,tf,symbol)){
+        tailIsStaleCliff=true;
+        scheduleStaleHeal(symbol,tf);
+      }else{
+        const observed=observedBar(symbol,tf,liveQ,tail);
+        if(observed){
+          const prior=heads.get(key)||barMemo.get(memoKey)?.rows?.at(-1);
+          if(prior?.time===observed.time){
+            rows.push({...prior,close:liveQ.bid,high:Math.max(prior.high,liveQ.bid),low:Math.min(prior.low,liveQ.bid)});
+          }else rows.push(observed);
+        }
+      }
+    }
+    if(isOpenEnd&&rows.length&&!tailIsStaleCliff&&hasMissingTradingGap(rows.at(-1).time,Date.now(),tf,symbol)){
+      tailIsStaleCliff=true;
+      scheduleStaleHeal(symbol,tf);
+    }
     if(tf==='D'&&liveTail&&rows.length)recordDailyRef(symbol,rows);
     if(res?.phase==='ready'&&res.noData&&!rows.length&&toNum>0&&!fromNum&&anchor==='to'){
       noDataMemo.set(memoKey+':'+reqLimit,Date.now());
       if(noDataMemo.size>48)noDataMemo.delete(noDataMemo.keys().next().value);
     }
-    if(liveTail&&rows.length){
+    if(liveTail&&rows.length&&!tailIsStaleCliff){
       const existing=barMemo.get(memoKey);
+      const existingLive=Boolean(existing?.rows?.length&&!hasMissingTradingGap(existing.rows.at(-1).time,Date.now(),tf,symbol));
       const rawLen=Array.isArray(res?.bars)?res.bars.length:0;
       const isIntraday=!['D','W','M'].includes(tf);
       // Never mark complete if broker cap truncated the request, cleanBars filtered weekend/outlier bars,
       // or an intraday slice returned >= 50 bars (prevents poisoning barMemo into a small stub).
       const isComplete=sentLimit>=100&&rawLen>0&&rawLen<sentLimit&&(!isIntraday||(rawLen===rows.length&&rawLen<50));
-      if(!existing||rows.length>=existing.rows.length||rows.length>=sentLimit){
-        rememberMemo(memoKey,rows,isComplete);
+      if(!existingLive||!existing||rows.length>=existing.rows.length||rows.length>=sentLimit){
+        rememberMemo(memoKey,rows,isComplete&&!res.moreHistory);
       }
     }
     const prev=heads.get(key),last=rows.at(-1);
@@ -919,10 +1040,12 @@
       liveReady.add(key);
       return rows.slice(-reqLimit);
     }
-    if(isOpenEnd&&last){
+    if(isOpenEnd&&last&&!tailIsStaleCliff){
+      staleHealTries.delete(key);
       const sameLast=prev&&(tf==='M'||tf==='W'||tf==='D'?brokerBarKey(prev.time,tf)===brokerBarKey(last.time,tf):prev.time===last.time);
-      if(tickArrivedDuringFetch&&sameLast){
-        rows[rows.length-1]={...last,high:Math.max(last.high,prev.high),low:Math.min(last.low,prev.low),close:prev.close};
+      if(sameLast&&(tickArrivedDuringFetch||prev.partial&&last.partial||tf==='M'&&keyEmitAt.has(key))){
+        const close=tickArrivedDuringFetch?prev.close:liveQ&&Date.now()-liveQ.time<12000?liveQ.bid:prev.close;
+        rows[rows.length-1]={...last,open:prev.partial&&last.partial?prev.open:last.open,high:Math.max(last.high,prev.high,close),low:Math.min(last.low,prev.low,close),close};
       }
       if(!prev||prev.time<=last.time||!tickArrivedDuringFetch)updateTail(key,rows.at(-1));
       else if(tf==='M'||tf==='W'||tf==='D'||prev.time-last.time===tfStepMs(tf))updateTail(key,prev);
@@ -1067,6 +1190,20 @@
       const headLimit=range?.anchor==='from'?target:Math.min(target,300);
       const memoKey=symbol+':'+tf+':0';
       let bars=null, preview=null;
+      // An older-page request can outlive several ticks or even a rollover.
+      // Resolve the live tail after every await, including the WebKit paint yield.
+      const followHead=()=>{
+        if(!isLiveTail||!bars?.length)return;
+        const head=heads.get(symbol+':'+tf);
+        if(!head||!currentPeriod(head,tf,Date.now(),symbol))return;
+        const last=bars.at(-1);
+        if(head.time===last.time)bars[bars.length-1]=head;
+        else if(head.time>last.time){
+          const memo=barMemo.get(memoKey)?.rows;
+          const seam=memo?.findIndex(b=>b.time===last.time)??-1;
+          if(seam>=0&&memo.at(-1).time===head.time)bars=bars.slice(0,-1).concat(memo.slice(seam)).slice(-target);
+        }
+      };
       if(isLiveTail){
         const hit=barMemo.get(memoKey);
         const ttl=tf==='D'||tf==='W'||tf==='M'?600000:120000;
@@ -1111,6 +1248,8 @@
             const badFlat=isIntraday&&!isEquityTicker(symbol)&&isFlatZeroVolBar(pTail)&&nowMs-pTail.time>=tfStepMs(tf);
             const staleTail=isIntraday&&!isEquityTicker(symbol)&&!isWeekendClosedNow(nowMs)&&
               (!pTail||nowMs-pTail.time>=Math.max(tfStepMs(tf)*2,120000));
+            const liveHead=heads.get(symbol+':'+tf);
+            if(liveHead&&pTail&&liveHead.time===pTail.time)rows[rows.length-1]=liveHead;
             if(rows.length&&!badFlat&&!staleTail&&(!cfg.primary||currentPeriod(pTail,tf,nowMs,symbol))){preview=rows;onBatch([...rows])}
           }).catch(()=>{});
         }
@@ -1125,9 +1264,10 @@
           rememberMemo(memoKey,bars);
         }
       }
+      followHead();
       if(bars.length&&preview!==bars)onBatch?.([...bars]);
       if(!bars.length||range?.anchor==='from'||target<=bars.length||
-          (bars.length<Math.min(headLimit,300)&&!(cfg.primary&&tf==='M'&&bars.length>=240))){
+          (bars.length<Math.min(headLimit,cfg.primary?280:300)&&!(cfg.primary&&tf==='M'&&bars.length>=240))){
         return bars;
       }
       // Stream deeper pages backward without stalling first paint (TradingView request_more_data parity).
@@ -1136,6 +1276,7 @@
         const want=Math.min(cfg.primary?1200:600,target-bars.length);
         const chunk=await fetchBarSlice(symbol,tf,{to:oldest-1},want);
         if(opts?.signal?.aborted)break;
+        followHead();
         const older=chunk.filter(b=>b.time<oldest);
         if(!older.length)break;
         bars=older.concat(bars);
@@ -1144,9 +1285,11 @@
           await yieldHistoryBatch();
         }
         if(opts?.signal?.aborted)break;
+        followHead();
         onBatch?.([...bars]);
-        if(chunk.length<Math.min(20,want))break;
+        if(chunk.length<Math.min(20,want)||bars[0].time<=Date.UTC(2000,1,1))break;
       }
+      followHead();
       return bars;
     },
     subscribe(t,raw,cb){
@@ -1171,7 +1314,7 @@
       schedule(0);
       return ()=>{
         const set=subs.get(key);set?.delete(cb);
-        if(!set?.size){rolling.delete(key);retryAfter.delete(key);subs.delete(key);liveReady.delete(key);heads.delete(key);delivered.delete(key);keyEmitAt.delete(key);subscribedAt.delete(key);}
+        if(!set?.size){const st=staleHealTimers.get(key);if(st)clearTimeout(st);staleHealTimers.delete(key);staleHealTries.delete(key);rolling.delete(key);retryAfter.delete(key);subs.delete(key);liveReady.delete(key);heads.delete(key);delivered.delete(key);keyEmitAt.delete(key);subscribedAt.delete(key);}
       };
     }
   };
@@ -1224,6 +1367,7 @@
           }
         }
         if(!liveReady.has(key)||!heads.has(key)){
+          if(hasMissingTradingGap(tail.time,Date.now(),spec.canonical,symbol)){scheduleStaleHeal(symbol,tf);return;}
           updateTail(key,tail);
           liveReady.add(key);
           for(const fn of active)try{fn({...tail})}catch{}
@@ -1231,11 +1375,17 @@
           return;
         }
         const prev=heads.get(key);
+        if(prev&&hasMissingTradingGap(prev.time,tail.time,spec.canonical,symbol)){
+          scheduleStaleHeal(symbol,tf);
+          return;
+        }
         const start=prev?rows.findIndex(b=>b.time>=prev.time):rows.length-1;
         const updates=start>=0?rows.slice(start):[tail];
         for(const bar of updates){
           const cur=heads.get(key);
           if(cur&&bar.time<cur.time)continue;
+          const q=quotes.get(symbol);
+          if(cur&&cur.time===bar.time&&q&&Date.now()-q.time<15000&&currentPeriod(cur,tf,q.time,symbol))continue;
           if(cur&&bar.time===cur.time&&bar.open===cur.open&&bar.high===cur.high&&bar.low===cur.low&&bar.close===cur.close)continue;
           updateTail(key,bar);
           keyEmitAt.set(key,Date.now());lastEmitAt=Date.now();
@@ -1253,6 +1403,7 @@
       if(document.hidden&&!subs.size)return;
       if(!catalog.size)await list();
       const wanted=new Set([...subs.keys()].map(k=>k.split(':')[0]));
+      for(const ticker of opening.keys())if(wanted.size<12)wanted.add(ticker);
       if(!document.hidden&&controller?.visible){
         for(const section of controller.state?.sections||[]){
           for(const item of section.items||[]){

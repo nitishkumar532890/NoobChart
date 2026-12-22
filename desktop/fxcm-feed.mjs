@@ -1,4 +1,6 @@
 import {readFileSync,writeFileSync} from 'node:fs';
+import {monthIndex} from './fxcm/altare-months.mjs';
+import {calendarHistory,monthlyPreview} from './fxcm/calendar-history.mjs';
 import {historyReader} from './fxcm/history-reader.mjs';
 import {historyStore} from './fxcm/history-store.mjs';
 import {
@@ -33,7 +35,19 @@ function sanitizeAndSortBars(rows, tf = '', symbol = '') {
 export function createFeed(enabled=false) {
   let key='';
   if(enabled)try{key=readFileSync(keyPath,'utf8').trim()}catch{}
-  const pending=new Map(), lastQuotes=new Map();
+  const pending=new Map(), lastQuotes=new Map(), lastGoodLive=new Map();
+  const rememberGoodLive=(symbol,tf,bars)=>{
+    if(!Array.isArray(bars)||bars.length<20||isLiveTailStale(bars,tf,Date.now(),symbol))return;
+    const k=symbol+'|'+tf;
+    lastGoodLive.delete(k);
+    lastGoodLive.set(k,{bars,at:Date.now()});
+    if(lastGoodLive.size>64)lastGoodLive.delete(lastGoodLive.keys().next().value);
+  };
+  const readGoodLive=(symbol,tf,maxAgeMs=120_000)=>{
+    const hit=lastGoodLive.get(symbol+'|'+tf);
+    if(!hit||Date.now()-hit.at>maxAgeMs||isLiveTailStale(hit.bars,tf,Date.now(),symbol))return null;
+    return hit.bars;
+  };
   // Priority semaphore for Altare bar calls so bursts never hit Altare's requests.size>=12 silent drop cliff.
   let activeFg=0, activeBg=0;
   const fgQueue=[], bgQueue=[];
@@ -69,7 +83,7 @@ export function createFeed(enabled=false) {
       const q=(data.quotes||[])[0];
       if(q?.time)s.lastQuoteAgeSec=Math.round((Date.now()-q.time)/1000);
       for(const qt of data.quotes||[]){
-        if(qt?.ticker&&Number.isFinite(qt.bid)&&qt.bid>0)lastQuotes.set(qt.ticker,qt);
+        if(qt?.ticker&&Number.isFinite(qt.bid)&&qt.bid>0&&qt.time>=(lastQuotes.get(qt.ticker)?.time||0))lastQuotes.set(qt.ticker,qt);
       }
     }else s.err++;
   }
@@ -107,7 +121,8 @@ export function createFeed(enabled=false) {
     pending.set(url,request);
     return request;
   }
-  const history=historyReader(page,{store:historyStore(dirname(keyPath))});
+  const store=historyStore(dirname(keyPath));
+  const history=historyReader(calendarHistory(page,{store}),{store});
   const charts=recentCharts(paired,Date.now,true,sym=>lastQuotes.get(sym)?.bid||0,(sym,tf,from,end,lim)=>history.readForward(sym,tf,from,end,lim));
   function paired(p,timeout){
     if(!/^[a-f0-9]{64}$/.test(key))return Promise.resolve({phase:enabled?'unpaired':'offline'});
@@ -119,19 +134,46 @@ export function createFeed(enabled=false) {
     {id:'fxcm',label:'FXCM',source:describeFeedHost(endpoint),phase:/^[a-f0-9]{64}$/.test(key)?'ready':'unpaired'},
   ];
   async function healLive(bars,tf,symbol,limit){
+    // A stale SDK page can trigger four serial lower-TF calls. Request the
+    // smallest and next lower page together, sharing pending chart loads.
+    const fastMinute=Number(tf)>=15&&isLiveTailStale(bars,tf,Date.now(),symbol)
+      ?charts.query({op:'bars',symbol,tf:'1',to:0,limit:300}).catch(()=>null):null;
     const healed=await healStaleLiveTail(bars,tf,symbol,async(helperTf,neededLimit=300)=>{
-      const lr=await charts.query({op:'bars',symbol,tf:helperTf,to:0,limit:neededLimit});
-      return Array.isArray(lr?.bars)?lr.bars:[];
+      const lr=helperTf==='1'&&fastMinute?await fastMinute:await charts.query({op:'bars',symbol,tf:helperTf,to:0,limit:neededLimit});
+      const rows=Array.isArray(lr?.bars)?lr.bars:[];
+      if(rows.length&&!isLiveTailStale(rows,helperTf,Date.now(),symbol)){
+        rememberGoodLive(symbol,helperTf,rows);
+        return rows;
+      }
+      // FXCM Demo flaps individual TFs back to Dec 18 between calls; reuse a recent (<120s)
+      // verified live snapshot of helperTf so higher TFs never collapse back to Dec 18.
+      return readGoodLive(symbol,helperTf)||rows;
     },{limit});
     return healed;
   }
+  // Re-read the live bid after *all* awaits, including disk previews,
+  // rollover probes and open-ended cache refreshes. Never mutate history.
   async function query(p){
+    const result=await request(p);
+    if(p.tf!=='M'||!['bars','preview','warm'].includes(p.op)||Number(p.to)||p.anchor==='from')return result;
+    const q=lastQuotes.get(p.symbol),tail=result?.bars?.at(-1);
+    if(!tail||!q||!(q.time<=Date.now()+1000&&Date.now()-q.time<12000)||
+        monthIndex(q.time)!==monthIndex(tail.time))return result;
+    const bar={...tail,close:q.bid,high:Math.max(tail.high,q.bid),low:Math.min(tail.low,q.bid)};
+    return {...result,bars:[...result.bars.slice(0,-1),bar]};
+  }
+  async function request(p){
     if(p.op==='backends')return {phase:key?'ready':'offline',backends:backends()};
     // Speculative requests share foreground work, but never change the saved chart.
     if(p.op==='warm'&&Object.hasOwn(TF_MINUTES,p.tf)&&/^[A-Z0-9._-]{1,48}$/.test(p.symbol))
       return charts.query({op:'bars',symbol:p.symbol,tf:p.tf,to:0,limit:300,warm:true});
     if(p.op==='preview'&&key&&Object.hasOwn(TF_MINUTES,p.tf)&&/^[A-Z0-9._-]{1,48}$/.test(p.symbol)){
       const snap=await history.currentSnapshot(p.symbol,p.tf,p.limit);
+      if(!snap.length&&p.tf==='M'){
+        const quote=lastQuotes.get(p.symbol);
+        if(!quote||Date.now()-quote.time>=12000)await page({op:'ticks',symbol:p.symbol,since:0},1800);
+        return {bars:await monthlyPreview(store,p.symbol,lastQuotes.get(p.symbol),p.limit)};
+      }
       if(!snap.length||isLiveTailStale(snap,p.tf,Date.now(),p.symbol))return {bars:[]};
       return {bars:snap};
     }
@@ -154,8 +196,17 @@ export function createFeed(enabled=false) {
     const res=await charts.query(p);
     if(p.op==='bars'&&!Number(p.to)&&!Number(p.from)&&p.anchor!=='from'&&res?.phase==='ready'&&Array.isArray(res.bars)&&res.bars.length&&Object.hasOwn(TF_MINUTES,p.tf)){
       const lim=Math.max(1,Math.min(2400,Math.trunc(Number(p.limit)||300)));
+      if(!isLiveTailStale(res.bars,p.tf,Date.now(),p.symbol)){
+        rememberGoodLive(p.symbol,p.tf,res.bars);
+      }else{
+        const recent=readGoodLive(p.symbol,p.tf);
+        if(recent)return {...res,bars:recent.slice(-lim),reusedLive:true};
+      }
       const healed=await healLive(res.bars,p.tf,p.symbol,lim);
-      if(healed!==res.bars)return {...res,bars:healed,healedFromLower:true};
+      if(healed!==res.bars){
+        rememberGoodLive(p.symbol,p.tf,healed);
+        return {...res,bars:healed,healedFromLower:true};
+      }
     }
     return p.op==='symbols'?{...res,backends:backends()}:res;
   }
@@ -183,7 +234,7 @@ export function createFeed(enabled=false) {
       }
     })().catch(()=>{});
   }
-  return {query,status:()=>({backends:backends(),telemetry}),close(){key='';pending.clear();lastQuotes.clear();fgQueue.length=0;bgQueue.length=0;history.close();charts.close()}};
+  return {query,status:()=>({backends:backends(),telemetry}),close(){key='';pending.clear();lastQuotes.clear();lastGoodLive.clear();fgQueue.length=0;bgQueue.length=0;history.close();charts.close()}};
 }
 
 // Per-engine cache shared by app windows. No session keys or quotes on disk.
@@ -337,31 +388,48 @@ export async function loadHistory(page,args,{from=0,limit=300,anchor='to',now=Da
   let bars=sanitizeAndSortBars(rawFirst,args.tf,args.symbol);
   if(refBid>0&&bars.length<=2)bars=stripOutlierStubsAgainstRef(bars,refBid);
   // Altare silently returns n=0 when overloaded, and FXCM Demo randomly returns
-  // 1-bar 2015/2016 rollover stubs on to=0 (e.g. NAS100 4338.9, SPX500 2066.68, US30 17791).
-  // Nudge `to` slightly to bypass the poisoned cache slot without touching phantom weekend stubs.
+  // corrupted rollover stubs (e.g. USOIL 81.85 / UKOIL 86.74 / NAS100 4338.9 / SPX500 2066.68 / US30 17791)
+  // OR truncated Dec-18 tails on to=0 while alternate cursors hit the live node.
   const isOnlyWeekendStub=rawFirst.length===1&&isPhantomWeekendStub(rawFirst[0]);
   const stubTime=Number.isFinite(first?.droppedStubTime)?first.droppedStubTime:(rawFirst.length&&rawFirst.length<=2&&bars.length===0&&Number.isFinite(rawFirst[0]?.time)?rawFirst[0].time:0);
   const stubCursor=stubTime>0?stubTime-1:0;
-  if(first?.phase==='ready'&&!isOnlyWeekendStub&&args.to===0&&bars.length===0&&Date.now()+1200<deadline){
-    const candidates=[Math.max(1,now()-1500),Math.max(1,now()-60000)];
-    if(stubCursor>0)candidates.push(stubCursor);
-    for(const retryTo of candidates){
+  const staleInitial=bars.length>0&&!args.warm&&Number.isFinite(bars.at(-1)?.close)&&isLiveTailStale(bars,args.tf,now(),args.symbol);
+  if(first?.phase==='ready'&&!isOnlyWeekendStub&&args.to===0&&(bars.length===0||staleInitial)&&Date.now()+1200<deadline){
+    const step=tfStepMs(args.tf);
+    const acceptAgeMs=Math.max(step*5,300_000);
+    const isFreshEnough=list=>list.length>=Math.min(20,target)&&(!isLiveTailStale(list,args.tf,now(),args.symbol)||now()-list.at(-1).time<=acceptAgeMs);
+    let best={res:first,raw:rawFirst,bars};
+    const wave1=[Math.max(1,now()-1500),Math.max(1,now()-65000)];
+    const wave2=[Math.max(1,now()-185000),Math.max(1,now()-300000)];
+    if(stubCursor>0&&bars.length===0)wave1.unshift(stubCursor);
+    for(const wave of [wave1,wave2]){
       if(Date.now()+1200>=deadline)break;
-      const retry=await page({...args,to:retryTo},Math.min(deadline-Date.now(),6000));
-      const rRaw=Array.isArray(retry?.bars)?retry.bars:[];
-      const rBars=sanitizeAndSortBars(rRaw,args.tf,args.symbol);
-      const checked=refBid>0&&rBars.length<=2?stripOutlierStubsAgainstRef(rBars,refBid):rBars;
-      if(checked.length>0){
-        first=retry;
-        rawFirst=rRaw;
-        bars=checked;
-        break;
+      const results=await Promise.all(wave.slice(0,3).map(async retryTo=>{
+        try{
+          const retry=await page({...args,to:retryTo},Math.min(deadline-Date.now(),6000));
+          const rRaw=Array.isArray(retry?.bars)?retry.bars:[];
+          const rBars=sanitizeAndSortBars(rRaw,args.tf,args.symbol);
+          const checked=refBid>0&&rBars.length<=2?stripOutlierStubsAgainstRef(rBars,refBid):rBars;
+          return {retry,rRaw,checked,retryTo};
+        }catch{return null;}
+      }));
+      let won=false;
+      for(const item of results){
+        if(!item||!item.checked.length)continue;
+        const fresh=isFreshEnough(item.checked);
+        const curLast=best.bars.at(-1)?.time||0;
+        const candLast=item.checked.at(-1)?.time||0;
+        const bestFresh=best.bars.length>0&&isFreshEnough(best.bars);
+        if((fresh&&!bestFresh)||(fresh===bestFresh&&(candLast>curLast||(candLast===curLast&&item.checked.length>best.bars.length)))){
+          best={res:item.retry,raw:item.rRaw,bars:item.checked};
+        }
+        if(fresh&&item.checked.length>=Math.min(20,target))won=true;
       }
-      const nextStub=Number.isFinite(retry?.droppedStubTime)?retry.droppedStubTime:(rRaw.length&&rRaw.length<=2&&Number.isFinite(rRaw[0]?.time)?rRaw[0].time:0);
-      if(stubCursor===0&&nextStub>0&&nextStub-1<retryTo&&candidates.length<5){
-        candidates.push(nextStub-1);
-      }
+      if(won||(best.bars.length>0&&!staleInitial))break;
     }
+    first=best.res;
+    rawFirst=best.raw;
+    bars=best.bars;
   }
   // Retry once on transient empty historical responses (Altare burst drop cliff).
   if(first?.phase==='ready'&&args.to>0&&rawFirst.length===0&&Date.now()-args.to<30*86400000&&Date.now()+1500<deadline){
@@ -373,9 +441,10 @@ export async function loadHistory(page,args,{from=0,limit=300,anchor='to',now=Da
       bars=sanitizeAndSortBars(rawFirst,args.tf,args.symbol);
     }
   }
-  // A nearly full monthly page already covers decades. Do not stall the
-  // first paint while waiting for one extra bar from a separate SDK call.
-  if(firstMonth&&bars.length>=240)return {...first,bars:bars.slice(-target),noData:false};
+  // Return almost-full live pages immediately. The progressive loader
+  // continues counting back from the first timestamp after first paint.
+  if(!args.to&&!from&&anchor==='to'&&target===300&&args.want===300&&bars.length>=(firstMonth?240:280))
+    return {...first,bars:bars.slice(-target),noData:false,moreHistory:bars.length<target};
   const rawEarliest=rawFirst.reduce((min,b)=>b&&Number.isFinite(b.time)&&b.time<min?b.time:min,Infinity);
   const safeEarliest=Number.isFinite(rawEarliest)?rawEarliest:0;
   const maxExtra=Math.min(6,Math.max(3,Math.ceil(target/250)+1));
@@ -388,6 +457,7 @@ export async function loadHistory(page,args,{from=0,limit=300,anchor='to',now=Da
   const shouldPage=Boolean(cursor>0&&(rawFirst.length>0||bars.length>0)&&(bars.length<target||rawFirst.length<300));
   if(shouldPage){
     for(let i=0;i<maxExtra&&bars.length<target;i++){
+      if(args.tf==='M'&&bars[0]?.time<=Date.UTC(2000,1,1))break;
       if(from>0&&bars.length>0&&bars[0].time<=from)break;
       const remaining=deadline-Date.now();
       if(remaining<600)break;
@@ -425,7 +495,7 @@ export async function loadHistory(page,args,{from=0,limit=300,anchor='to',now=Da
       }
       const combined=rows.concat(bars);
       const med=rows.length>=5?medianClose(rows):refBid;
-      const cleanCombined=med>0?combined.filter(b=>!(bars.includes(b)&&bars.length<=2&&isFlatBar(b)&&Math.abs(b.close-med)/med>0.20)):combined;
+      const cleanCombined=med>0?combined.filter(b=>!(bars.length<=2&&bars.includes(b)&&isFlatBar(b)&&Math.abs(b.close-med)/med>0.20)):combined;
       bars=sanitizeAndSortBars(cleanCombined,args.tf,args.symbol);
       const nextCursor=rows[0].time-1;
       if(nextCursor>=cursor)break;

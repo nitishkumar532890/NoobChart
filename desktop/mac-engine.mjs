@@ -9,7 +9,7 @@ import path from 'node:path';
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.NC_MAC_ENGINE_PORT || 45112);
 const CACHE_DIR = process.env.NC_MAC_CACHE_DIR || path.join(os.homedir(), 'Library', 'Caches', 'com.noobchart.desktop.worker2', 'bars');
-const APP_VERSION = (process.env.NC_VERSION || 'v.1.1.1.59').trim();
+const APP_VERSION = (process.env.NC_VERSION || 'v.1.1.1.60').trim();
 const inferTier = () => {
   const explicit = String(process.env.NC_DEVICE_TIER || '').trim().toLowerCase();
   if (explicit === 'lite' || explicit === 'normal' || explicit === 'ultra') return explicit;
@@ -524,3 +524,9 @@ const shutdown = () => {
 };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+const parentPid = Number(process.env.NC_PARENT_PID || 0);
+if (Number.isInteger(parentPid) && parentPid > 1) {
+  setInterval(() => {
+    try { process.kill(parentPid, 0); } catch { shutdown(); }
+  }, 2000).unref();
+}

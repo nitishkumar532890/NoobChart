@@ -25,7 +25,7 @@ iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
 # 2. Bundle local Mac Accelerator engine script and chart providers
 cp -R "$ROOT/desktop/login-assets" "$APP_DIR/Contents/Resources/"
 mkdir -p "$APP_DIR/Contents/Resources/fxcm"
-cp "$ROOT"/desktop/fxcm/{canonical-bars,history-reader,history-store,history-cache,ranges}.mjs "$APP_DIR/Contents/Resources/fxcm/"
+cp "$ROOT"/desktop/fxcm/{canonical-bars,calendar-history,altare-months,history-reader,history-store,history-cache,ranges}.mjs "$APP_DIR/Contents/Resources/fxcm/"
 cp "$ROOT/desktop/fxcm-feed.mjs" "$APP_DIR/Contents/Resources/"
 cp "$ROOT/desktop/mac-engine.mjs" "$APP_DIR/Contents/Resources/mac-engine.mjs"
 cp "$ROOT"/desktop/macos/*.js "$APP_DIR/Contents/Resources/"

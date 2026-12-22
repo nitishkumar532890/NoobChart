@@ -7,7 +7,11 @@ import {canonicalizeBars} from './canonical-bars.mjs';
 // Never persist forming prices, tick sequences or session credentials here.
 export function historyStore(dir){
   const pending=new Set();
-  const file=k=>join(dir,'history-v32-'+(k.endsWith('|back')?'back-':'')+(createHash('sha256').update(k).digest()[0]%24)+'.json');
+  const file=k=>{
+    const prefix=k.endsWith('|verified')?'verified-v2-':k.endsWith('|month')?'month-days-v1-':
+      /\|[DWM](?:\||$)/.test(k)?'history-v34-':'history-v32-';
+    return join(dir,prefix+(k.endsWith('|back')?'back-':'')+(createHash('sha256').update(k).digest()[0]%24)+'.json');
+  };
   return {
     async read(k){
       try{

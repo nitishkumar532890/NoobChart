@@ -29,7 +29,8 @@ final class LocalEngineSupervisor {
         env["NC_MAC_ENGINE_PORT"] = "\(port)"
         env["NC_W2_KEY"] = key
         env["NC_FXCM_DEMO"] = "1"
-        env["NC_VERSION"] = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.59"
+        env["NC_VERSION"] = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.60"
+        env["NC_PARENT_PID"] = "\(ProcessInfo.processInfo.processIdentifier)"
         env["NC_DEVICE_TIER"] = ChartWindowController.computeDeviceTier()
         proc.environment = env
         proc.standardOutput = FileHandle.nullDevice
@@ -114,7 +115,7 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
     (function() {
       if (!["https://www.noobchart.com", "https://noobchart.com"].includes(location.origin)) return;
       if (window.__NC_DESKTOP__) return;
-      const version = "v.1.1.1.59";
+      const version = "v.1.1.1.60";
       window.__NC_DESKTOP__ = { platform: "macos", arch: "x86_64", version: version, nativeTabs: true };
       window.__NC_DEVICE_PROFILE__ = \(profileJson);
       const pending = new Map();
@@ -1025,7 +1026,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func showAbout(_ sender: Any?) {
-        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.59"
+        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.60"
         let alert = NSAlert()
         alert.messageText = "NoobChart Worker 2 (Intel x86_64)"
         alert.informativeText = "Version \(ver)\nHybrid Native macOS WebKit/Metal + Instant Local Shell + SSD Bar Cache Engine."

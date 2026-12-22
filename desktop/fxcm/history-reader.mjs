@@ -34,6 +34,9 @@ export function historyReader(remote,{now=Date.now,store}={}){
     if(historical){
       const hit=ranges.read(k,to,p.compact?depth:4800);
       const wantMin=Math.min(depth,Math.max(300,p.want||300));
+      // DemoFeed's SDK window has a January 2000 floor. Don't discard
+      // the final partial page to issue another impossible countBack.
+      if(p.tf==='M'&&hit.length&&hit[0].time<=Date.UTC(2000,1,1))return {phase:'ready',bars:hit.slice(-depth)};
       if(hit.length>=wantMin){
         if(!p.prefetch&&hit.length<(p.want||300)+2100)lookAhead(k,p,hit[0].time-1);
         return {phase:'ready',bars:hit.slice(-depth)};

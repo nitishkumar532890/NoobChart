@@ -139,9 +139,10 @@ export function canonicalizeBars(rows, tf = '', symbol = '', { now = Date.now(),
     }
     // Strip flat zero-volume echo stubs that inherit a just-dropped corrupted spike close
     // (e.g. FXCM USOIL 30m: Sat 45.98->81.85 dropped, leaving Mon 23:00 flat 81.85 echo!).
-    if (isIntraday && isFlatZeroVolBar(b) && poisonedCloses.has(b.close)) {
+    if ((isIntraday || tfStr === 'D') && isFlatZeroVolBar(b) && poisonedCloses.has(b.close)) {
       continue;
     }
+    poisonedCloses.clear();
     out.push(b);
   }
   while (out.length > 0 && isPhantomWeekendStub(out[out.length - 1])) {
@@ -169,6 +170,40 @@ export function isLiveTailStale(bars, tf, now = Date.now(), symbol = '') {
   if (!last || !Number.isFinite(last.time)) return true;
   const step = tfStepMs(tfStr);
   return (now - last.time) >= Math.max(step * 2, 120_000);
+}
+
+// Counts approximate open FXCM weekday trading milliseconds between prevMs and nextMs,
+// excluding weekend closure (Fri 21:45 -> Sun 23:00 UTC) and daily rollover break
+// (21:45 -> 23:05 UTC). Used to block floating live tick candles across missing-history cliffs
+// like USOIL 1m jumping directly from Fri Dec 18 21:44 (81.675) to Tue Dec 22 11:01 (82.594).
+export function missedWeekdayTradingMs(prevMs, nextMs) {
+  if (!Number.isFinite(prevMs) || !Number.isFinite(nextMs) || nextMs <= prevMs) return 0;
+  let t = prevMs;
+  const cap = Math.min(nextMs, prevMs + 14 * 86_400_000);
+  let missed = 0;
+  const STEP = 15 * 60_000;
+  while (t < cap) {
+    const chunkEnd = Math.min(cap, t + STEP);
+    const d = new Date(t);
+    const dow = d.getUTCDay();
+    const minOfDay = d.getUTCHours() * 60 + d.getUTCMinutes();
+    const isWeekend = (dow === 5 && minOfDay >= 21 * 60 + 45) || dow === 6 || (dow === 0 && minOfDay < 23 * 60);
+    const isRollover = dow >= 1 && dow <= 4 && minOfDay >= 21 * 60 + 45 && minOfDay < 23 * 60 + 5;
+    if (!isWeekend && !isRollover) missed += chunkEnd - t;
+    t = chunkEnd;
+  }
+  return missed;
+}
+
+export function hasMissingTradingGap(prevMs, nextMs, tf, symbol = '') {
+  if (!Number.isFinite(prevMs) || !Number.isFinite(nextMs) || nextMs <= prevMs) return false;
+  const tfStr = String(tf || '');
+  if (!Object.hasOwn(TF_MINUTES, tfStr) || ['D', 'W', 'M'].includes(tfStr)) return false;
+  if (isEquitySymbol(symbol)) return false;
+  const step = tfStepMs(tfStr);
+  // Crypto trades weekends too, so raw delta above threshold is a missing cliff only for non-crypto via weekday count.
+  const missed = isCryptoSymbol(symbol) ? (nextMs - prevMs) : missedWeekdayTradingMs(prevMs, nextMs);
+  return missed > Math.max(step * 6, 30 * 60_000);
 }
 
 export function aggregateBarsIntoTf(lowerBars, targetTf) {
@@ -229,6 +264,15 @@ export async function healStaleLiveTail(bars, tf, symbol, fetchLower, { now = Da
       if (lastAgg.time <= lastKnownTime) continue;
       const newer = agg.filter((b) => b.time > lastKnownTime);
       if (!newer.length) continue;
+      // Avoid stitching a huge weekday missing-session cliff (e.g. Dec 18 -> Dec 21 09:30).
+      // When the lower TF window starts far after cur, return the clean contiguous live window instead.
+      const hasCliff = hasMissingTradingGap(lastKnownTime, newer[0].time, tfStr, symbol);
+      if (hasCliff && agg.length >= 20) {
+        cur = limit > 0 && agg.length > limit ? agg.slice(-limit) : agg;
+        changed = true;
+        continue;
+      }
+      if (hasCliff) continue;
       const merged = canonicalizeBars(cur.concat(newer), tfStr, symbol, { now });
       cur = limit > 0 && merged.length > limit ? merged.slice(-limit) : merged;
       changed = true;

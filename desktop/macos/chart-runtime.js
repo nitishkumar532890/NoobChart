@@ -554,7 +554,23 @@
       if(wasCombined && !inFrame) overlay.call(u);
       return result;
     };
+    // One input can finish a placement, change selection and echo a synced
+    // drawing synchronously. Paint the settled state once before returning.
+    let batch=0, dirty=false;
+    for(const method of ['pointerDown','pointerUp','syncDrawings']){
+      const fn=u[method];
+      if(typeof fn!=='function')continue;
+      u[method]=function(...args){
+        batch++;
+        try{return fn.apply(this,args)}
+        finally{
+          if(!--batch&&dirty){dirty=false;u.render()}
+        }
+      };
+    }
     u.render=function(){
+      if(batch&&!inFrame){dirty=true;return}
+      dirty=false;
       if(combined){
         clearTimeout(sepTimer); sepTimer=0;
         // Standalone hover, selection or drag. Remove the previous image
