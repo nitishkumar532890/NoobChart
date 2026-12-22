@@ -33,6 +33,23 @@ const EXTRA_CLOUD_KEYS = [
 const keys = new Set([...BASE_CLOUD_KEYS, ...EXTRA_CLOUD_KEYS]);
 const APPEARANCE_KEY = 'noobchart_appearance_v1';
 const native = window.localStorage;
+const worker2 = Boolean(globalThis.__ncSyncGuardInstalled);
+const DRAWINGS = 'noobchart_drawings_by_symbol_v1';
+let drawingReadAt = 0;
+let drawingError = false;
+let drawingSentAt = 0;
+let sendingDrawings = false;
+function drawingState() {
+  if (!accountId) return 'Local only';
+  if (!navigator.onLine) return 'Offline';
+  if (drawingError) return 'Retry pending';
+  if (pending.has(DRAWINGS)) return 'Saving';
+  return drawingSentAt || drawingReadAt ? 'Cloud synced' : 'Connecting';
+}
+function drawingChanged() {
+  window.dispatchEvent(new CustomEvent('noobchart:drawings-hydrated'));
+}
+if (worker2) window.__ncDrawingCloudState = drawingState;
 let accountId;
 let accessToken = null;
 let client;
@@ -79,7 +96,7 @@ async function telegramWorkspace(query = {}, options = {}) {
     accessToken = null;
     try {
       const { data: refreshed } = await client.auth.refreshSession();
-      if (refreshed?.session?.access_token) {
+      if (refreshed?.session?.access_token && (!worker2 || refreshed.session.user?.id === accountId)) {
         accessToken = refreshed.session.access_token;
         return telegramWorkspace(query, { ...options, _retriedAuth: true, syncToken: true });
       }
@@ -128,6 +145,7 @@ function dedupeCloudDrawingsList(list) {
 function mergeDrawingsMapJson(localRaw, remoteRaw) {
   if (!localRaw) return remoteRaw;
   if (!remoteRaw) return localRaw;
+  if (worker2 && window.__ncSyncGuardApi) return window.__ncSyncGuardApi.mergeDrawingsMaps(localRaw,remoteRaw);
   try {
     const localMap = JSON.parse(localRaw);
     const remoteMap = JSON.parse(remoteRaw);
@@ -168,11 +186,15 @@ async function readEntries(entries, consume, concurrency = 12) {
       try {
         const stamp = cacheKey('revision:' + entry_key);
         const reusable = keys.has(entry_key) && typeof updated_at === 'string';
-        if (reusable && native.getItem(stamp) === updated_at && native.getItem(cacheKey(entry_key)) !== null) return;
+        if (reusable && native.getItem(stamp) === updated_at && native.getItem(cacheKey(entry_key)) !== null) {
+          if (entry_key === DRAWINGS) drawingReadAt = Date.now();
+          return;
+        }
         const value = await telegramWorkspace({ key: entry_key }, { syncToken: Boolean(accessToken), timeoutMs: 8_000 });
         if (value.found && !pending.has(entry_key)) {
           let nextContents = value.contents;
-          if (entry_key === 'noobchart_drawings_by_symbol_v1') {
+          if (entry_key === DRAWINGS) {
+            drawingReadAt = Date.now();
             const currentLocal = values.get(entry_key) ?? native.getItem(cacheKey(entry_key));
             nextContents = mergeDrawingsMapJson(currentLocal, value.contents);
           }
@@ -211,6 +233,7 @@ function queue(key, contents) {
     return;
   }
   pending.set(key, contents);
+  if (worker2 && key === DRAWINGS) emitCloudState();
   try { native.setItem(cacheKey('pending:' + key), JSON.stringify(contents)); } catch {}
   schedule(150);
 }
@@ -330,27 +353,64 @@ async function flush({ keepalive = false } = {}) {
       accessToken = token;
     }
     const pushEntry = async ([key, contents]) => {
+      const drawings = worker2 && key === DRAWINGS;
+      if (drawings && sendingDrawings) return;
+      if (drawings) sendingDrawings = true;
       try {
+        if (drawings) {
+          // After a restart (or a long offline session), reconcile the server
+          // copy before pushing an entire map. A newer edit supersedes this one.
+          if (!drawingReadAt || Date.now()-drawingReadAt > 45000) {
+            const latest = await telegramWorkspace({key},{timeoutMs:10000});
+            drawingReadAt = Date.now();
+            if (pending.get(key) !== contents) return;
+            if (latest.found && typeof latest.contents === 'string') {
+              const merged = mergeDrawingsMapJson(contents,latest.contents);
+              if (merged !== contents) {
+                scopedStorage.setItem(key,merged);
+                drawingChanged();
+                return;
+              }
+            }
+          }
+          if (pending.get(key) !== contents) return;
+        }
+        const pendingAtSend = drawings ? native.getItem(cacheKey('pending:' + key)) : null;
+        const payload = drawings && pendingAtSend && contents
+          ? mergeDrawingsMapJson(contents,JSON.parse(pendingAtSend)) : contents;
         await telegramWorkspace({ key }, {
           method: 'PUT',
           headers: { 'content-type': 'text/plain;charset=UTF-8' },
-          body: contents === null ? '0' : '1' + contents,
+          body: payload === null ? '0' : '1' + payload,
           keepalive,
           syncToken: keepalive,
         });
+        if (drawings) {
+          drawingSentAt = Date.now();
+          drawingError = false;
+          try { native.setItem(cacheKey('w2-drawing-upload-at'),String(drawingSentAt)); } catch {}
+        }
         if (pending.get(key) === contents) {
           pending.delete(key);
           lastSyncAt = Date.now();
-          try { native.removeItem(cacheKey('pending:' + key)); } catch {}
+          try {
+            const stored = native.getItem(cacheKey('pending:' + key));
+            if (!drawings || stored === pendingAtSend) native.removeItem(cacheKey('pending:' + key));
+          } catch {}
         }
       } catch (err) {
-        if (err?.status >= 400 && err?.status < 500 && err.status !== 401 && err.status !== 408 && err.status !== 429) {
+        if (drawings) {
+          drawingError = true;
+          retry = true;
+        } else if (err?.status >= 400 && err?.status < 500 && err.status !== 401 && err.status !== 408 && err.status !== 429) {
           console.warn(`[noobchart] Dropping rejected sync key "${key}" (${err.status})`);
           pending.delete(key);
           try { native.removeItem(cacheKey('pending:' + key)); } catch {}
         } else {
           retry = true;
         }
+      } finally {
+        if (drawings) { sendingDrawings = false; emitCloudState(); }
       }
     };
     const entriesToSend = [...pending];
@@ -513,7 +573,8 @@ export const scopedStorage = {
   },
   setItem(key, value) {
     if (!accountId || !keys.has(key)) return native.setItem(key, value);
-    const contents = String(value);
+    const contents = worker2 && key === DRAWINGS
+      ? mergeDrawingsMapJson(this.getItem(key),String(value)) : String(value);
     if (this.getItem(key) === contents) return;
     values.set(key, contents);
     cache(key, contents);
@@ -538,7 +599,9 @@ export async function startWorkspaceCloud(supabase) {
   accountId = data.session?.user?.id;
   accessToken = data.session?.access_token || null;
   client.auth.onAuthStateChange((event, session) => {
-    if (session?.access_token) accessToken = session.access_token;
+    if (worker2 && session?.user?.id !== accountId) {
+      accessToken = null;
+    } else if (session?.access_token) accessToken = session.access_token;
     if (event !== 'INITIAL_SESSION' && session?.user?.id !== accountId) setTimeout(() => location.reload());
   });
   if (!accountId) return;
@@ -581,6 +644,7 @@ export async function startWorkspaceCloud(supabase) {
     remoteEntries = await readIndex(5_000);
     const indexed = new Set(remoteEntries.map(row => row.entry_key));
     cloudInitialized = indexed.size > 0;
+    if (worker2 && !indexed.has(DRAWINGS) && !values.has(DRAWINGS)) drawingReadAt = Date.now();
     const knownEntries = remoteEntries.filter(row => keys.has(row.entry_key));
     const priorityEntries = knownEntries.filter(row => PRIORITY_CLOUD_KEYS.has(row.entry_key));
     const deferredEntries = knownEntries.filter(row => !PRIORITY_CLOUD_KEYS.has(row.entry_key));
@@ -654,7 +718,10 @@ export async function startWorkspaceCloud(supabase) {
     if (!keys.has(rawKey)) return;
     if (values.get(rawKey) === ev.newValue) return;
     values.set(rawKey, ev.newValue);
-    if (rawKey === 'noobchart_drawings_by_symbol_v1') return;
+    if (rawKey === DRAWINGS) {
+      if (worker2) drawingChanged();
+      return;
+    }
     window.dispatchEvent(new CustomEvent('noobchart:cloud-hydrated'));
   });
   document.addEventListener('visibilitychange', () => {
@@ -662,6 +729,30 @@ export async function startWorkspaceCloud(supabase) {
     else if (document.visibilityState === 'hidden') void flushWorkspaceCloudNow({ keepalive: true });
   });
   window.addEventListener('online', () => schedule(100));
+  if (worker2) {
+    // Only poll the index while visible. A matching revision avoids
+    // downloading history, and an edit in progress always takes precedence.
+    let checking = false;
+    const check = async () => {
+      if (checking || !navigator.onLine || document.hidden || pending.has(DRAWINGS) || sendingDrawings ||
+          Date.now()-Math.max(lastRefreshAt,drawingReadAt,drawingSentAt)<20000) return;
+      checking = true;
+      try {
+        const index = await readIndex();
+        await readEntries(index.filter(x=>x.entry_key===DRAWINGS), (key,contents)=>{
+          if (values.get(key) === contents) return;
+          values.set(key,contents);
+          cache(key,contents);
+          drawingChanged();
+        });
+      } catch { /* the next visible check retries */ }
+      finally { checking=false; emitCloudState(); }
+    };
+    window.setInterval(check,45000);
+    window.addEventListener('focus',check);
+    window.addEventListener('online',emitCloudState);
+    window.addEventListener('offline',emitCloudState);
+  }
   window.addEventListener('beforeunload', () => { void flushWorkspaceCloudNow({ keepalive: true }); });
   window.addEventListener('pagehide', () => { void flushWorkspaceCloudNow({ keepalive: true }); });
 }

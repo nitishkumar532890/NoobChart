@@ -13,6 +13,7 @@ public final class DemoFeed {
  static volatile TradingSessionStatus session;
  static IGateway gateway;
  static final Map<String,String> history=new ConcurrentHashMap<>(), streams=new ConcurrentHashMap<>();
+ static final Map<String,Long> snaps=new ConcurrentHashMap<>();
  static final Set<String> watching=ConcurrentHashMap.newKeySet();
  static final Map<String,IFXCMTimingInterval> intervals=new HashMap<>();
  static {
@@ -50,7 +51,7 @@ public final class DemoFeed {
      if(q.getOpenTimestamp()!=null && q.getBidClose()>0)
         out.println("bar "+key+" "+q.getOpenTimestamp().getTime()+" "+q.getBidOpen()+" "+q.getBidHigh()+" "+q.getBidLow()+" "+q.getBidClose()+" "+q.getTickVolume());
      if(q.getFXCMContinuousFlag()==IFixDefs.FXCMCONTINUOUS_END){history.remove(id);out.println("end "+key);}
-   }else if(watching.contains(sym) && (q.getRequestID()==null || id.isEmpty() || streams.containsKey(id))) {
+   }else if(watching.contains(sym) && (q.getRequestID()==null || id.isEmpty() || streams.containsKey(id) || snaps.containsKey(id))) {
      UTCTimestamp time=q.getTimestamp();
      if(time==null)time=q.getCloseTimestamp();
      if(time!=null && q.getBidClose()>0)out.println("tick "+sym+" "+time.getTime()+" "+q.getBidClose()+" "+q.getAskClose());
@@ -58,7 +59,24 @@ public final class DemoFeed {
  }
  static synchronized void load(String cmd) throws Exception {
    String[] p=cmd.split(" ");
-   if(p.length<2 || !p[1].matches("[a-zA-Z0-9./_-]{1,32}"))return;
+   if(p.length<2)return;
+   if(p[0].equals("snap")){
+     // Batched live quote snapshot fallback when FXCM's external bbo push server is unreachable.
+     long now=System.currentTimeMillis();
+     snaps.entrySet().removeIf(en->now-en.getValue()>30000);
+     MarketDataRequest sreq=new MarketDataRequest();
+     sreq.setMDEntryTypeSet(MarketDataRequest.MDENTRYTYPESET_BIDASK);
+     sreq.setSubscriptionRequestType(SubscriptionRequestTypeFactory.SNAPSHOT);
+     int added=0;
+     for(int i=1;i<p.length&&added<12;i++){
+       if(!p[i].matches("[a-zA-Z0-9./_-]{1,32}"))continue;
+       TradingSecurity inst=session.getSecurity(p[i]);
+       if(inst!=null){sreq.addRelatedSymbol(inst);added++;}
+     }
+     if(added>0)snaps.put(gateway.sendMessage(sreq),now);
+     return;
+   }
+   if(!p[1].matches("[a-zA-Z0-9./_-]{1,32}"))return;
    String name=p[1];
    TradingSecurity instrument=session.getSecurity(name);
    if(instrument==null){out.println("missing "+name);return;}
@@ -79,7 +97,10 @@ public final class DemoFeed {
      req.setFXCMTimingInterval(intervals.get(p[2]));
      long end=Long.parseLong(p[3]);
      long minutes=p[2].equals("W")?10080:p[2].equals("D")?1440:p[2].equals("M")?43200:Integer.parseInt(p[2]);
-     Date from=new Date(Math.max(946684800000L,(end>0?end:System.currentTimeMillis())-(minutes*550+4320)*60000L));
+     // Exchange-listed equities have fewer trading hours in a calendar week.
+     // A wider window avoids three sequential SDK requests for 300 intraday bars.
+     int periods=name.contains(".") && minutes<=240 ? 2000 : 550;
+     Date from=new Date(Math.max(946684800000L,(end>0?end:System.currentTimeMillis())-(minutes*periods+4320)*60000L));
      req.setFXCMStartDate(new UTCDate(from));
      req.setFXCMStartTime(new UTCTimeOnly(from));
      if(end>0){

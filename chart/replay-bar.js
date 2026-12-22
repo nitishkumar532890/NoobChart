@@ -403,10 +403,13 @@ export class ReplayController {
       const st = ws?.replay?.state;
       const ch = ws?.active?.chart;
       const cTime = st?.cursorTime ?? ch?.replay?.state?.cursorTime;
+      const tvState = ch?.__ncTvReplayState;
+      const tfMs = Math.max(1000, timeframeToMs(ch?.market?.timeframe));
       if ((st?.active || ch?.replay?.state?.active) && Number.isFinite(cTime) && ch?.market?.symbol) {
         this.replayAnchor = {
           symbol: ch.market.symbol,
           cursorTime: cTime,
+          anchorEnd: Number.isFinite(tvState?.anchorEnd) ? tvState.anchorEnd : cTime + tfMs,
           playing: Boolean(st?.playing || ch?.replay?.state?.playing),
         };
       }
@@ -508,7 +511,12 @@ export class ReplayController {
             this.onOpen?.();
             const tfMs = Math.max(1000, timeframeToMs(ch.market?.timeframe));
             const prePadBars = 360;
-            const prevSpacing = getNativeRenderer(ch)?.coords?.getViewport?.()?.barSpacing ?? null;
+            const prevVp = getNativeRenderer(ch)?.coords?.getViewport?.() ?? null;
+            const prevPp = getNativeRenderer(ch)?.scene?.panes?.get?.('price');
+            const prevManual = prevPp?.manualScale && Number.isFinite(prevPp.manualScale.min) && Number.isFinite(prevPp.manualScale.max) && prevPp.manualScale.max > prevPp.manualScale.min
+              ? { min: prevPp.manualScale.min, max: prevPp.manualScale.max } : null;
+            const prevSpacing = prevVp?.barSpacing ?? null;
+            const prevRightOffset = prevVp?.rightOffset ?? null;
 
             // Wait for Vela's own replayCarry / replayStart to finish deep history load
             if (ws.replay.state.active && ch.replay?.state?.cursorTime == null) {
@@ -546,13 +554,19 @@ export class ReplayController {
                 await ch.replay.loadMore(Math.max(400, prePadBars - visibleCount));
               }
             } else {
-              const aligned = Math.floor(anchor.cursorTime / tfMs) * tfMs;
-              await ws.replay.start({ from: aligned });
+              const targetFrom = Number.isFinite(anchor.anchorEnd) ? anchor.anchorEnd - tfMs : anchor.cursorTime;
+              await ws.replay.start({ from: Math.max(0, targetFrom) });
             }
 
             if (myGen !== this.restoreGen || ws.active?.chart !== ch) return;
             if (ws.replay.state.active) {
-              this.alignViewportAfterCut(ch, { preserveZoom: Boolean(prevSpacing), prevSpacing });
+              this.alignViewportAfterCut(ch, {
+                preserveZoom: Boolean(prevSpacing),
+                prevSpacing,
+                prevRightOffset,
+                hadManualScale: Boolean(prevManual),
+                manualScale: prevManual,
+              });
               this.applyTickSource();
               if (anchor.playing && !ws.replay.state.playing) {
                 ws.replay.play(this.speedMs);
@@ -772,17 +786,15 @@ export class ReplayController {
     this.syncUi();
   }
 
-  alignViewportAfterCut(chart, { preserveZoom = false, prevSpacing = null } = {}) {
+  alignViewportAfterCut(chart, { preserveZoom = false, prevSpacing = null, prevRightOffset = null, hadManualScale = false, manualScale = null } = {}) {
     const r = getNativeRenderer(chart);
     if (!r?.coords) return;
     const n = r.coords.barCount;
     const w = r.coords.width;
     if (!(n > 0) || !(w > 0)) return;
-    chart.renderer?.set?.('autoScale', true);
-    for (const pane of r.scene?.panes?.values?.() || []) pane.manualScale = null;
-    for (const sl of r.scene?.indicatorScales?.values?.() || []) sl.manualScale = null;
-
-    const rightOffset = Math.max(8, r.scene?.style?.margins?.right ?? 12);
+    const pp = r.scene?.panes?.get?.('price');
+    const keepRight = preserveZoom && Number.isFinite(prevRightOffset);
+    const rightOffset = keepRight ? prevRightOffset : Math.max(8, r.scene?.style?.margins?.right ?? 12);
     let rawSpacing;
     if (preserveZoom && Number.isFinite(prevSpacing) && prevSpacing > 0) {
       rawSpacing = prevSpacing;
@@ -799,9 +811,30 @@ export class ReplayController {
       const clamped = r.clampViewport(rawSpacing, rightOffset);
       r.coords.setViewport(clamped);
       r.targetBarSpacing = clamped.barSpacing;
-      r.scheduler?.invalidate?.(4);
-      r.emitViewportChange?.();
     }
+    if (hadManualScale && pp) {
+      if (manualScale && Number.isFinite(manualScale.min) && Number.isFinite(manualScale.max) && manualScale.max > manualScale.min) {
+        pp.manualScale = { ...manualScale };
+        pp.scale = { ...manualScale };
+        pp.scaleTarget = { ...manualScale };
+        pp.initialized = true;
+      } else {
+        r.computeScales?.();
+        r.easeScales?.(10000);
+        if (pp.scaleTarget && pp.scaleTarget.max > pp.scaleTarget.min) {
+          pp.scale = { ...pp.scaleTarget };
+          pp.manualScale = { ...pp.scaleTarget };
+          pp.initialized = true;
+        }
+      }
+      r.axisScaleButtons?.reposition?.();
+    } else if (!hadManualScale) {
+      chart.renderer?.set?.('autoScale', true);
+      for (const pane of r.scene?.panes?.values?.() || []) pane.manualScale = null;
+      for (const sl of r.scene?.indicatorScales?.values?.() || []) sl.manualScale = null;
+    }
+    r.scheduler?.invalidate?.(4);
+    r.emitViewportChange?.();
   }
 
   async ensureDeepHistory(targetBars = 4000) {
@@ -1020,7 +1053,7 @@ export class ReplayController {
     }
     if (this.tfEl) {
       const tfRaw = String(ws?.active?.chart?.market?.timeframe || '15');
-      this.tfEl.textContent = /^\d+$/.test(tfRaw) ? (Number(tfRaw) >= 60 ? `${Number(tfRaw) / 60}h` : `${tfRaw}m`) : tfRaw;
+      this.tfEl.textContent = /^\d+$/.test(tfRaw) ? (Number(tfRaw) >= 60 && Number(tfRaw) % 60 === 0 ? `${Number(tfRaw) / 60}h` : `${tfRaw}m`) : tfRaw;
     }
 
     if (this.cursorEl) {

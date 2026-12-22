@@ -28,7 +28,14 @@ export function isMainWindow() {
   return getWindowKey() === 'main';
 }
 
+// Worker 2 uses one switch for the whole Mac, including tabs created later.
+// Read once at boot so a restored window URL cannot override a newer choice.
+const worker2 = Boolean(globalThis.__ncSyncGuardInstalled);
+const MASTER_KEY = 'nc_w2_global_drawings_v1';
 function defaultGlobalSyncForBoot() {
+  if (worker2) {
+    try { return window.localStorage.getItem(MASTER_KEY) !== '0'; } catch { return true; }
+  }
   const params = getUrlParams();
   const q = params.get('global_sync');
   if (q === '1' || q === 'true') return true;
@@ -81,7 +88,13 @@ export function getTabsState() {
   if (!cachedState) {
     cachedState = readRawTabsState(winKey) || createInitialTabsState(winKey);
     const params = getUrlParams();
-    if (params.has('global_sync')) {
+    if (worker2) {
+      const active = defaultGlobalSyncForBoot();
+      try {
+        if (window.localStorage.getItem(MASTER_KEY) === null) window.localStorage.setItem(MASTER_KEY,'1');
+      } catch {}
+      for (const tab of cachedState.tabs) tab.globalSync = active;
+    } else if (params.has('global_sync')) {
       const active = cachedState.tabs.find((t) => t.id === cachedState.activeTabId) || cachedState.tabs[0];
       if (active) active.globalSync = defaultGlobalSyncForBoot();
     }
@@ -122,10 +135,13 @@ export function isGlobalSyncEnabled() {
   return Boolean(getActiveTab()?.globalSync);
 }
 
-export function setGlobalSyncEnabled(enabled) {
+export function setGlobalSyncEnabled(enabled, local = true) {
   const st = getTabsState();
   const nextVal = Boolean(enabled);
-  const nextTabs = st.tabs.map((t) => (t.id === st.activeTabId ? { ...t, globalSync: nextVal } : t));
+  if (worker2 && local) {
+    try { window.localStorage.setItem(MASTER_KEY, nextVal ? '1' : '0'); } catch {}
+  }
+  const nextTabs = st.tabs.map((t) => (worker2 || t.id === st.activeTabId ? { ...t, globalSync: nextVal } : t));
   saveTabsState({ ...st, tabs: nextTabs }, true);
   try {
     window.dispatchEvent(new CustomEvent('noobchart:global-sync-changed', { detail: { active: nextVal, tabId: st.activeTabId } }));
@@ -158,7 +174,7 @@ export function createNewTabState({ symbol = 'BINANCE:BTCUSDT', timeframe = '15'
     symbol,
     timeframe,
     persistKey: `noobchart_workspace_win_${winKey}_${id}_v1`,
-    globalSync: false,
+    globalSync: worker2 && isGlobalSyncEnabled(),
   };
   const next = {
     activeTabId: id,
@@ -203,7 +219,7 @@ export function openNewNoobChartWindow({ url, seedTab = null } = {}) {
     target.searchParams.set('nc_tab', seedTab.id || 'tab-1');
     target.searchParams.set('global_sync', seedTab.globalSync ? '1' : '0');
   } else {
-    target.searchParams.set('global_sync', '0');
+    if (!worker2) target.searchParams.set('global_sync', '0');
   }
   const finalUrl = url || target.toString();
   const macHandler = window.webkit?.messageHandlers?.ncDesktop;
@@ -294,6 +310,9 @@ export function drawingsContentHash(drawings) {
         p: Array.isArray(d.points) ? d.points.map((pt) => [Number(pt?.time) || 0, Number(pt?.price) || 0]) : [],
         s: d.style || null,
         tx: d.text ?? null,
+        // Risk, labels and tool-specific settings must travel with geometry.
+        props: d.props && Object.fromEntries(Object.entries(d.props).filter(([k]) =>
+          !['ncCellId', 'ncSymbol', 'ncCreatedAt', 'ncUpdatedAt'].includes(k))),
         v: d.visible !== false,
         l: Boolean(d.locked),
         sh: d.showOn ?? null,
@@ -342,6 +361,10 @@ function ensureChannel() {
 if (typeof window !== 'undefined') {
   ensureChannel();
   window.addEventListener('storage', (ev) => {
+    if (worker2 && ev.key === MASTER_KEY) {
+      if (isGlobalSyncEnabled() !== (ev.newValue !== '0')) setGlobalSyncEnabled(ev.newValue !== '0', false);
+      return;
+    }
     if (ev.key !== GLOBAL_SYNC_PULSE_KEY || !ev.newValue) return;
     try {
       handleIncomingPayload(JSON.parse(ev.newValue));

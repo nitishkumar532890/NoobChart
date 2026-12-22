@@ -9,15 +9,19 @@ import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'nc-worker2-test-'));
-let engine,url;
+let engine, url, handoffPort;
 before(async () => {
   const socket = net.createServer().listen(0,'127.0.0.1');
   await once(socket,'listening');
   const port=socket.address().port;
   await new Promise(done=>socket.close(done));
+  const hSocket = net.createServer().listen(0,'127.0.0.1');
+  await once(hSocket,'listening');
+  handoffPort=hSocket.address().port;
+  await new Promise(done=>hSocket.close(done));
   url='http://127.0.0.1:'+port;
   engine=spawn(process.execPath,[fileURLToPath(new URL('../mac-engine.mjs',import.meta.url))],
-    { env:{...process.env, NC_W2_KEY:'fixture-key',NC_MAC_ENGINE_PORT:String(port),NC_MAC_CACHE_DIR:path.join(root,'cache')},
+    { env:{...process.env, NC_W2_KEY:'fixture-key',NC_MAC_ENGINE_PORT:String(port),NC_HANDOFF_PORT:String(handoffPort),NC_MAC_CACHE_DIR:path.join(root,'cache')},
       stdio:['ignore','pipe','inherit'] });
   await once(engine.stdout,'data');
 });
@@ -25,23 +29,28 @@ after(async () => {
   if(engine?.exitCode===null) {engine.kill();await once(engine,'exit');}
   await fs.rm(root,{recursive:true,force:true});
 });
-test('Worker 2 browser handoff is single use and requires the correct native key and origin',async()=>{
+test('Worker 2 browser handoff accepts noobchart.com origin, is single use, and closes ephemeral port after take',async()=>{
   const nonce='a'.repeat(32), tokens={nonce,access_token:'test-access',refresh_token:'test-refresh'};
-  const native={'x-w2-key':'fixture-key'};
-  const post=(route,headers= native,body={nonce})=>fetch(url+'/auth-'+route,{method:'POST',headers,body:JSON.stringify(body)});
-  assert.equal((await post('start',{})).status,403);
-  assert.equal((await post('start')).status,204);
-  assert.equal((await fetch(url+'/login')).status,200);
-  const js=await (await fetch(url+'/auth-page.js')).text();
-  assert.doesNotMatch(js,/45110|noobchart:\/\/auth/);
-  assert.match(js,/auth-handoff/);
-  assert.equal((await post('handoff',{origin:'https://www.noobchart.com'},tokens)).status,403);
-  assert.equal((await post('handoff',{origin:url},{...tokens,nonce:'b'.repeat(32)})).status,410);
-  assert.equal((await post('handoff',{origin:url},tokens)).status,204);
-  assert.equal((await post('take',{origin:url})).status,403);
-  assert.deepEqual(await (await post('take')).json(),tokens);
-  assert.equal((await post('take')).status,410);
+  const native={'x-w2-key':'fixture-key','content-type':'application/json'};
+  const post=(targetUrl,route,headers=native,body={nonce})=>fetch(targetUrl+'/auth-'+route,{method:'POST',headers,body:JSON.stringify(body)});
+  assert.equal((await post(url,'start',{})).status,403);
+  assert.equal((await post(url,'start')).status,204);
+  const hUrl='http://127.0.0.1:'+handoffPort;
+  await new Promise(r=>setTimeout(r,40));
+  const preflight=await fetch(hUrl+'/auth-handoff',{method:'OPTIONS',headers:{origin:'https://www.noobchart.com','access-control-request-method':'POST','access-control-request-private-network':'true'}});
+  assert.equal(preflight.status,204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'),'https://www.noobchart.com');
+  assert.equal(preflight.headers.get('access-control-allow-private-network'),'true');
+  assert.equal((await post(hUrl,'handoff',{origin:'https://evil.example','content-type':'application/json'},tokens)).status,403);
+  assert.equal((await post(hUrl,'handoff',{origin:'https://www.noobchart.com','content-type':'application/json'},{...tokens,nonce:'b'.repeat(32)})).status,410);
+  const okRes=await post(hUrl,'handoff',{origin:'https://www.noobchart.com','content-type':'application/json'},tokens);
+  assert.equal(okRes.status,200);
+  assert.equal((await post(url,'take',{origin:'https://www.noobchart.com'})).status,403);
+  assert.deepEqual(await (await post(url,'take')).json(),tokens);
+  assert.equal((await post(url,'take')).status,410);
   assert.equal((await fetch(url+'/login')).status,410);
+  await new Promise(r=>setTimeout(r,40));
+  await assert.rejects(()=>fetch(hUrl+'/auth-handoff',{method:'OPTIONS'}));
 });
 
 test('browser login is isolated from cloud workspace reloads and uses the code flow',async()=>{

@@ -1,3 +1,5 @@
+import dns from 'node:dns';
+dns.setDefaultResultOrder?.('ipv4first');
 import {createFeed} from './fxcm-feed.mjs';
 import http from 'node:http';
 import crypto from 'node:crypto';
@@ -7,7 +9,7 @@ import path from 'node:path';
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.NC_MAC_ENGINE_PORT || 45112);
 const CACHE_DIR = process.env.NC_MAC_CACHE_DIR || path.join(os.homedir(), 'Library', 'Caches', 'com.noobchart.desktop.worker2', 'bars');
-const APP_VERSION = (process.env.NC_VERSION || 'v.1.1.1.24').trim();
+const APP_VERSION = (process.env.NC_VERSION || 'v.1.1.1.55').trim();
 const MAX_MEM_ENTRIES = 128;
 const MAX_DISK_FILES = 240;
 const DISK_TTL_MS = 24 * 60 * 60 * 1000;
@@ -128,14 +130,122 @@ function sendJson(res, status, data, origin = '') {
   res.end(JSON.stringify(data));
 }
 
-// The native app alone creates and consumes handoffs. No credentials on disk,
-// no production URL scheme and no CORS access to this channel.
+// The native app alone creates and consumes handoffs (X-W2-Key protected).
+// The hosted https://www.noobchart.com login page posts tokens to /auth-handoff
+// on an ephemeral 127.0.0.1:45110 listener (active only while sign-in waits) or
+// on the primary Worker 2 port. No credentials are written to disk.
 const appSecret = process.env.NC_W2_KEY;
 delete process.env.NC_W2_KEY;
-let handoff, expiry;
+const HANDOFF_PORT = Number(process.env.NC_HANDOFF_PORT ?? 45110);
+const HANDOFF_TTL_MS = 5 * 60 * 1000;
+const NONCE_RE = /^[A-Za-z0-9_-]{8,128}$/;
+let handoff = null;
+let expiry = null;
+let handoffServer = null;
+
+function stopHandoffServer() {
+  if (!handoffServer) return;
+  const srv = handoffServer;
+  handoffServer = null;
+  try { srv.close(); } catch {}
+}
+
+function clearHandoff() {
+  handoff = null;
+  if (expiry) {
+    clearTimeout(expiry);
+    expiry = null;
+  }
+  stopHandoffServer();
+}
+
+function writeHandoffCors(res, safeOrigin) {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (safeOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', safeOrigin);
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    res.setHeader('Access-Control-Max-Age', '600');
+    res.setHeader('Vary', 'Origin, Access-Control-Request-Private-Network');
+  }
+}
+
+async function handlePublicHandoffPost(req, res, expectedHost) {
+  const origin = req.headers.origin || '';
+  const safeOrigin = resolveAllowedOrigin(origin);
+  writeHandoffCors(res, safeOrigin);
+  const finish = (code, body = null) => {
+    if (body) {
+      res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(body));
+    } else {
+      res.writeHead(code);
+      res.end();
+    }
+  };
+  const hostHeader = String(req.headers.host || '').toLowerCase();
+  const portNum = expectedHost.split(':')[1] || '';
+  const allowedHost = hostHeader === expectedHost || hostHeader === `localhost:${portNum}`;
+  if (!allowedHost || !appSecret) return finish(403);
+  if (req.method === 'OPTIONS') {
+    if (origin && !safeOrigin) return finish(403);
+    return finish(204);
+  }
+  if (req.method !== 'POST' || Number(req.headers['content-length'] || 0) > 32768) return finish(400);
+  if (!safeOrigin) return finish(403);
+  let parsed;
+  try {
+    const raw = await readBody(req);
+    if (Buffer.byteLength(raw, 'utf8') > 32768) return finish(400);
+    parsed = JSON.parse(raw || '{}');
+  } catch {
+    return finish(400);
+  }
+  const { nonce, access_token, refresh_token } = parsed || {};
+  if (typeof nonce !== 'string' || !NONCE_RE.test(nonce)) return finish(400);
+  if (!handoff || nonce !== handoff.nonce) return finish(410);
+  if (!handoff.tokens && [access_token, refresh_token].every((x) => typeof x === 'string' && x.length > 0)) {
+    handoff.tokens = { nonce, access_token, refresh_token };
+    return finish(200, { ok: true });
+  }
+  return finish(handoff.tokens ? 200 : 400, handoff.tokens ? { ok: true } : null);
+}
+
+function ensureHandoffServer() {
+  if (handoffServer || !HANDOFF_PORT || HANDOFF_PORT === PORT) return;
+  const expectedHost = `${HOST}:${HANDOFF_PORT}`;
+  const srv = http.createServer((req, res) => {
+    const route = String(req.url || '').split('?')[0];
+    if (route === '/auth-handoff') {
+      void handlePublicHandoffPost(req, res, expectedHost).catch(() => {
+        try { res.writeHead(400); res.end(); } catch {}
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  srv.on('error', () => {
+    // Port 45110 may already be owned by the main NoobChart app; noobchart:// deep link still works.
+    if (handoffServer === srv) handoffServer = null;
+  });
+  srv.listen(HANDOFF_PORT, HOST, () => {
+    if (!handoff && handoffServer === srv) stopHandoffServer();
+  });
+  srv.unref?.();
+  handoffServer = srv;
+}
+
 const assets = new Map(['auth-page.js','auth-callback.js','auth-ink.webp','home.css','auth-layout.css','design-tokens.css','shadcn.css','brand/favicon.png','brand/favicon.svg','brand/logo-mark.svg','brand/noobchart-logo.png'].map(f=>['/'+f,f]));
 for(const [route,file] of [['/login','login.html'],['/signup','signup.html'],['/auth/callback','auth-callback.html']]) assets.set(route,file);
 async function browserLogin(req,res,route) {
+  if (route === '/auth-handoff') {
+    return handlePublicHandoffPost(req, res, `${HOST}:${PORT}`);
+  }
   res.setHeader('Cache-Control','no-store');
   res.setHeader('Referrer-Policy','no-referrer');
   res.setHeader('X-Frame-Options','DENY');
@@ -153,25 +263,25 @@ async function browserLogin(req,res,route) {
   }
   if(req.method!=='POST'||Number(req.headers['content-length']||Infinity)>32768) return finish(400);
   const native=!req.headers.origin&&req.headers['x-w2-key']===appSecret;
-  if(!native && (route!=='/auth-handoff'||req.headers.origin!=='http://'+host))return finish(403);
-  const {nonce,access_token,refresh_token}=JSON.parse(await readBody(req));
-  if(!/^[a-f0-9]{32}$/i.test(nonce))return finish(400);
-  if(native && route==='/auth-start'){
-    handoff={nonce}; clearTimeout(expiry);
-    expiry=setTimeout(()=>{handoff=null;},300000).unref();
+  if(!native) return finish(403);
+  const {nonce}=JSON.parse(await readBody(req));
+  if(typeof nonce!=='string'||!NONCE_RE.test(nonce))return finish(400);
+  if(route==='/auth-start'){
+    handoff={nonce, tokens:null};
+    if(expiry) clearTimeout(expiry);
+    expiry=setTimeout(clearHandoff, HANDOFF_TTL_MS);
+    expiry.unref?.();
+    ensureHandoffServer();
     return finish(204);
   }
   if(!handoff || nonce!==handoff.nonce)return finish(410);
-  if(route==='/auth-handoff' && !handoff.tokens && [access_token,refresh_token].every(x=>typeof x==='string'&&x.length)){
-    handoff.tokens={nonce,access_token,refresh_token};
-    return finish(204);
-  }
-  if(native && route==='/auth-take'){
+  if(route==='/auth-take'){
     if(!handoff.tokens)return finish(204);
-    const tokens=handoff.tokens; handoff=null; clearTimeout(expiry);
+    const tokens=handoff.tokens;
+    clearHandoff();
     res.writeHead(200,{'Content-Type':'application/json'}); return res.end(JSON.stringify(tokens));
   }
-  if(native && route==='/auth-cancel'){handoff=null;clearTimeout(expiry);return finish(204);}
+  if(route==='/auth-cancel'){clearHandoff();return finish(204);}
   return finish(403);
 }
 
@@ -201,6 +311,9 @@ const server = http.createServer(async (req, res) => {
       if (!appSecret||origin||req.headers['x-w2-key']!==appSecret||req.method!=='GET')
         return sendJson(res,403,{ok:false},'');
       return sendJson(res,200,await fxcm.query(Object.fromEntries(url.searchParams)),'');
+    }
+    if (req.method === 'GET' && url.pathname === '/fxcm-status') {
+      return sendJson(res,200,{ok:true,version:APP_VERSION,...(fxcm.status?.()||{})},origin);
     }
     if (req.method === 'GET' && url.pathname === '/health') {
       sendJson(res, 200, {
@@ -329,6 +442,7 @@ setInterval(async () => {
 }, 5 * 60 * 1000).unref();
 
 const shutdown = () => {
+  clearHandoff();
   fxcm.close();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 300);

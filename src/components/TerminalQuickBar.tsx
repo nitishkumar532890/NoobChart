@@ -29,6 +29,14 @@ export const TerminalQuickBar = React.memo(function TerminalQuickBar() {
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [gridOn, setGridOn] = React.useState(true);
   const [globalSyncOn, setGlobalSyncOn] = React.useState(true);
+  const readCloud = () => (window as Window & {__ncDrawingCloudState?: () => string}).__ncDrawingCloudState?.() ?? '';
+  const [cloud, setCloud] = React.useState(readCloud);
+  React.useEffect(() => {
+    const refresh = () => setCloud(readCloud());
+    window.addEventListener('noobchart:cloud-state', refresh);
+    refresh();
+    return () => window.removeEventListener('noobchart:cloud-state', refresh);
+  }, []);
 
   const attach = React.useCallback(() => {
     const rightBar = document.querySelector<HTMLElement>('.vela-topbar-right');
@@ -126,15 +134,17 @@ export const TerminalQuickBar = React.memo(function TerminalQuickBar() {
             data-nc-global-sync-pill
           >
             <Globe className="size-3.5" strokeWidth={2} />
-            <span className="hidden md:inline">Sync</span>
+            <span className="hidden md:inline">{cloud ? (globalSyncOn ? 'Global Sync' : 'Sync off') : 'Sync'}</span>
             <span
-              className={`size-1.5 rounded-full ${globalSyncOn ? 'bg-emerald-500' : 'bg-current opacity-40'}`}
+              className={`size-1.5 rounded-full ${cloud && cloud !== 'Cloud synced' ? 'bg-amber-500' : globalSyncOn ? 'bg-emerald-500' : 'bg-current opacity-40'}`}
               aria-hidden="true"
             />
           </Button>
         </TooltipTrigger>
         <TooltipContent side="bottom">
-          {globalSyncOn
+          {cloud ? <><strong>{cloud}</strong><br/>{globalSyncOn
+            ? 'Same symbol across all tabs, layouts and windows'
+            : 'Drawings stay in this tab'}</> : globalSyncOn
             ? 'Global Sync ON — drawings sync across tabs & windows (click to isolate this chart)'
             : 'Global Sync OFF — independent chart (click to sync drawings globally)'}
         </TooltipContent>
@@ -215,6 +225,10 @@ export const TerminalQuickBar = React.memo(function TerminalQuickBar() {
                 />
               </div>
 
+              {cloud && <div className="mt-1 text-xs text-muted-foreground" role="status">
+                <div>{globalSyncOn ? 'Same symbol in all tabs and layouts' : 'Separate drawings for each tab'}</div>
+                <div className="mt-1 font-medium">{cloud === 'Local only' ? 'Saved locally · Sign in for cloud sync' : cloud}</div>
+              </div>}
               <Separator className="my-2" />
 
               <div className="grid grid-cols-2 gap-1.5">

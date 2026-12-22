@@ -29,7 +29,7 @@ final class LocalEngineSupervisor {
         env["NC_MAC_ENGINE_PORT"] = "\(port)"
         env["NC_W2_KEY"] = key
         env["NC_FXCM_DEMO"] = "1"
-        env["NC_VERSION"] = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.24"
+        env["NC_VERSION"] = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.55"
         proc.environment = env
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
@@ -49,13 +49,14 @@ final class LocalEngineSupervisor {
 
 final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     let webView: WKWebView
+    private let ownsMessageHandler: Bool
     private var downloadDestURL: URL?
 
     private static let bridgeScript: String = """
     (function() {
       if (!["https://www.noobchart.com", "https://noobchart.com"].includes(location.origin)) return;
       if (window.__NC_DESKTOP__) return;
-      const version = "v.1.1.1.24";
+      const version = "v.1.1.1.55";
       window.__NC_DESKTOP__ = { platform: "macos", arch: "x86_64", version: version, nativeTabs: true };
       const pending = new Map();
       let seq = 1;
@@ -78,8 +79,12 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
         });
       }
       window.__ncNativeCall = callNative;
-      window.__ncDesktopOpenExternalLogin = () => callNative("browserLogin");
-      window.__ncDesktopCancelLogin = () => callNative("cancelLogin");
+      window.__ncDesktopOpenExternalLogin = function(nonce, loginUrl) {
+        return callNative("openExternalLogin", { nonce: nonce, url: loginUrl });
+      };
+      window.__ncDesktopCancelLogin = function() {
+        return callNative("cancelLogin");
+      };
       window.__ncDesktopCache = {
         getBars: function(key, limit) {
           return callNative("getBars", { key: key, limit: limit || 0 });
@@ -107,7 +112,7 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
     })();
     """
 
-    private static let runtimeScripts = ["market-sessions", "fxcm-provider", "chart-runtime"].compactMap { name -> WKUserScript? in
+    private static let runtimeScripts = ["sync-guard", "market-sessions", "symbol-icons", "fxcm-provider", "chart-runtime", "tv-replay", "tv-tools"].compactMap { name -> WKUserScript? in
         guard let url = Bundle.main.url(forResource: name, withExtension: "js"),
               let js = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -126,14 +131,55 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
         return config
     }
 
+    private static let localChartShellData: Data? = {
+        guard let url = Bundle.main.url(forResource: "chart-standalone", withExtension: "html", subdirectory: "web-shell") else {
+            return nil
+        }
+        return try? Data(contentsOf: url, options: .mappedIfSafe)
+    }()
+
+    private static let localChartCSP = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' data: blob: https://accounts.google.com https://apis.google.com https://static.cloudflareinsights.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://accounts.google.com; font-src 'self' data:; img-src 'self' data: https: blob:; connect-src 'self' https://feed.noobchart.com https://*.supabase.co wss://*.supabase.co https://api.binance.com https://api.binance.us https://fapi.binance.com wss://stream.binance.com:9443 wss://stream.binance.com wss://stream.binance.us:9443 wss://fstream.binance.com https://api.exchange.coinbase.com wss://ws-feed.exchange.coinbase.com https://api.kraken.com wss://ws.kraken.com https://api.hyperliquid.xyz wss://api.hyperliquid.xyz https://accounts.google.com https://cloudflareinsights.com http://127.0.0.1:45110 http://localhost:45110; frame-src 'self' https://accounts.google.com https://*.supabase.co; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+
+    func reloadChart() {
+        guard let url = webView.url else { return }
+        webView.evaluateJavaScript("window.__ncFlushBeforeReload?.(); true") { [weak self] _, _ in
+            guard let self, self.webView.url == url else { return }
+            self.loadChartURL(url)
+        }
+    }
+
+    func loadChartURL(_ targetURL: URL, forceLive: Bool = false) {
+        let host = targetURL.host?.lowercased() ?? ""
+        let isChart = (host == "www.noobchart.com" || host == "noobchart.com") &&
+            (targetURL.path == "/chart" || targetURL.path == "/chart/")
+        if !forceLive, isChart, let htmlData = ChartWindowController.localChartShellData,
+           let resp = HTTPURLResponse(
+                url: targetURL,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Content-Security-Policy": ChartWindowController.localChartCSP,
+                    "Cache-Control": "no-store",
+                    "X-NoobChart-Shell": "bundled"
+                ]
+           ) {
+            webView.loadSimulatedRequest(URLRequest(url: targetURL), response: resp, responseData: htmlData)
+            return
+        }
+        let policy: URLRequest.CachePolicy = forceLive ? .reloadIgnoringLocalCacheData : .returnCacheDataElseLoad
+        webView.load(URLRequest(url: targetURL, cachePolicy: policy, timeoutInterval: 30))
+    }
+
     init(url: URL? = nil, configuration: WKWebViewConfiguration? = nil, isPopup: Bool = false) {
         let resolvedConfig = ChartWindowController.makeConfiguration(popupConfig: configuration)
+        self.ownsMessageHandler = (configuration == nil)
         let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: isPopup ? 520 : 1440, height: isPopup ? 720 : 900), configuration: resolvedConfig)
         wv.allowsBackForwardNavigationGestures = false
         wv.allowsMagnification = false
         wv.wantsLayer = true
         wv.layer?.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-        wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) NoobChartDesktop/1.1.1.24 Safari/605.1.15"
+        wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) NoobChartDesktop/1.1.1.55 Safari/605.1.15"
         self.webView = wv
 
         let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
@@ -169,22 +215,25 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
 
         wv.navigationDelegate = self
         wv.uiDelegate = self
-        resolvedConfig.userContentController.removeScriptMessageHandler(forName: "ncDesktop")
-        resolvedConfig.userContentController.add(self, name: "ncDesktop")
+        if configuration == nil {
+            resolvedConfig.userContentController.removeScriptMessageHandler(forName: "ncDesktop")
+            resolvedConfig.userContentController.add(self, name: "ncDesktop")
+        }
 
         if let targetURL = url {
-            let policy: URLRequest.CachePolicy = (targetURL.path == "/chart" || targetURL.path == "/")
-                ? .reloadIgnoringLocalCacheData
-                : .useProtocolCachePolicy
-            wv.load(URLRequest(url: targetURL, cachePolicy: policy, timeoutInterval: 30))
+            loadChartURL(targetURL, forceLive: false)
         }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     deinit {
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "ncDesktop")
+        if ownsMessageHandler {
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: "ncDesktop")
+        }
     }
+
+    var shouldRemoveMessageHandlerOnClose: Bool { ownsMessageHandler }
 
     // MARK: - Local Mac Engine Bridge
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -199,8 +248,15 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
         let payload = (body["payload"] as? [String: Any]) ?? [:]
         let port = LocalEngineSupervisor.shared.port
 
-        if action == "browserLogin" { browserLogin(); resolveJs(reqId,json:"{}"); return }
-        if action == "cancelLogin" { stopLogin(); return }
+        if action == "openExternalLogin" {
+            let nonce = payload["nonce"] as? String
+            let urlStr = payload["url"] as? String
+            startExternalLogin(nonce: nonce, loginUrlString: urlStr)
+            resolveJs(reqId, json: "{}")
+            return
+        }
+        if action == "browserLogin" { startExternalLogin(); resolveJs(reqId, json: "{}"); return }
+        if action == "cancelLogin" { stopLogin(); resolveJs(reqId, json: "{}"); return }
         if action == "getBars", let key = payload["key"] as? String {
             let limit = (payload["limit"] as? Int) ?? 0
             var comps = URLComponents(string: "http://127.0.0.1:\(port)/bars")!
@@ -236,7 +292,7 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
             }
         } else if action == "fxcm" {
             var url=URLComponents(string:"http://127.0.0.1:\(port)/fxcm")!
-            url.queryItems=["op","symbol","tf","to","since"].compactMap { name in
+            url.queryItems=["op","symbol","tf","to","from","limit","anchor","since"].compactMap { name in
                 guard let text=payload[name] as? String,text.utf8.count<=512 else {return nil}
                 return URLQueryItem(name:name,value:text)
             }
@@ -262,80 +318,326 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
         if let title = webView.title, !title.isEmpty {
             window?.title = title + " · Worker 2"
         }
+        if pendingDesktopLogin != nil {
+            flushPendingDesktopLogin()
+        }
     }
 
-    private var loginTask: Task<Void,Never>?
+    private var loginTask: Task<Void, Never>?
     private var loginNonce = ""
+    private var mintedLoginNonces: [String] = []
+    private var lastBrowserLaunchAt: Date = .distantPast
+    private var pendingDesktopLogin: (accessToken: String, refreshToken: String, nonce: String)?
+    private var isFlushingLogin = false
+    private var loginFlushRetries = 0
+
+    private func isAuthUrl(_ url: URL) -> Bool {
+        let host = (url.host ?? "").lowercased()
+        let path = url.path.lowercased()
+        if host.contains("accounts.google.com") || (host.hasSuffix(".supabase.co") && path.contains("/auth/")) {
+            return true
+        }
+        if (host == "www.noobchart.com" || host == "noobchart.com") &&
+            (path == "/login" || path == "/login.html" || path == "/signup" || path == "/signup.html") {
+            return true
+        }
+        return false
+    }
+
+    private func isValidNonce(_ value: String) -> Bool {
+        guard value.count >= 8 && value.count <= 128 else { return false }
+        return value.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil
+    }
+
+    private func recordMintedNonce(_ nonce: String) {
+        if let idx = mintedLoginNonces.firstIndex(of: nonce) {
+            mintedLoginNonces.remove(at: idx)
+        }
+        mintedLoginNonces.append(nonce)
+        if mintedLoginNonces.count > 10 {
+            mintedLoginNonces.removeFirst(mintedLoginNonces.count - 10)
+        }
+    }
+
+    func hasMintedNonce(_ nonce: String) -> Bool {
+        mintedLoginNonces.contains(nonce)
+    }
+
     private func handoff(_ route: String, _ nonce: String) async throws -> Data {
         let engine = LocalEngineSupervisor.shared
         guard engine.running else { throw URLError(.cannotConnectToHost) }
-        var request = URLRequest(url:URL(string:"http://127.0.0.1:\(engine.port)/auth-\(route)")!, timeoutInterval:4)
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(engine.port)/auth-\(route)")!, timeoutInterval: 4)
         request.httpMethod = "POST"
-        request.setValue(engine.key, forHTTPHeaderField:"X-W2-Key")
-        request.httpBody = try JSONEncoder().encode(["nonce":nonce])
-        let (data,response) = try await URLSession.shared.data(for:request)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {throw URLError(.badServerResponse)}
+        request.setValue(engine.key, forHTTPHeaderField: "X-W2-Key")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["nonce": nonce])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
         return data
     }
-    func stopLogin() {
+
+    func stopLogin(clearMinted: Bool = true) {
         loginTask?.cancel()
+        loginTask = nil
         let old = loginNonce
         loginNonce = ""
-        if !old.isEmpty { Task { _ = try? await handoff("cancel",old) } }
+        if clearMinted { mintedLoginNonces.removeAll() }
+        if !old.isEmpty {
+            Task { _ = try? await handoff("cancel", old) }
+        }
     }
+
     func browserLogin() {
-        stopLogin()
-        let nonce = UUID().uuidString.replacingOccurrences(of:"-",with:"")
-        loginNonce = nonce
-        loginTask = Task { @MainActor [weak self] in
-            do {
-                _ = try await self?.handoff("start",nonce)
-                try Task.checkCancellation()
-                guard self != nil, let url = URL(string:"http://127.0.0.1:45112/login?desktop_handoff=\(nonce)&next=/chart"),
-                      NSWorkspace.shared.open(url) else { throw URLError(.badURL) }
-                for _ in 0..<300 {
-                    try await Task.sleep(nanoseconds:1_000_000_000)
-                    guard let self, let win=self.window, self.loginNonce == nonce else {return}
-                    let data = try await self.handoff("take",nonce)
-                    if data.isEmpty {continue}
-                    try Task.checkCancellation()
-                    guard let tokens = try JSONSerialization.jsonObject(with:data) as? [String:String], tokens["nonce"] == nonce,
-                          let target = self.webView.url, target.scheme=="https", ["www.noobchart.com","noobchart.com"].contains(target.host ?? "") else {throw URLError(.badURL)}
-                    // The hosted workspace may reload as soon as Supabase saves its session.
-                    // Only treat that navigation as success if this exact session was persisted.
-                    let result = try? await self.webView.callAsyncJavaScript("""
-                      if(!['https://www.noobchart.com','https://noobchart.com'].includes(location.origin)) return false;
-                      for(let i=0;i<50&&!window.__ncDesktopCompleteLogin;i++)await new Promise(done=>setTimeout(done,100));
-                      return await window.__ncDesktopCompleteLogin?.(tokens);
-                      """,arguments:["tokens":tokens],in:nil,contentWorld:.page)
-                    if result as? Bool != true {
-                        try await Task.sleep(nanoseconds: 650_000_000)
-                        try Task.checkCancellation()
-                        guard let current=self.webView.url, current.scheme=="https", current.host==target.host else { throw URLError(.badURL) }
-                        let saved=try await self.webView.callAsyncJavaScript("""
-                          if(!['https://www.noobchart.com','https://noobchart.com'].includes(location.origin))return false;
-                          const session=JSON.parse(localStorage.getItem('noobchart_sb_auth_v1')||'null');
-                          return !!session?.user?.id && session.access_token===tokens.access_token;
-                          """,arguments:["tokens":tokens],in:nil,contentWorld:.page)
-                        guard saved as? Bool == true else {throw URLError(.userAuthenticationRequired)}
+        startExternalLogin()
+    }
+
+    func startExternalLogin(nonce rawNonce: String? = nil, loginUrlString: String? = nil, nextPath: String? = nil) {
+        let trimmedRaw = rawNonce?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let nonce = isValidNonce(trimmedRaw) ? trimmedRaw : UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let resolvedNext: String = {
+            if let np = nextPath, !np.isEmpty, np.hasPrefix("/"), !np.hasPrefix("//") { return np }
+            return "/chart"
+        }()
+        let targetStr: String
+        if let s = loginUrlString, let parsed = URL(string: s),
+           parsed.scheme?.lowercased() == "https",
+           let host = parsed.host?.lowercased(), (host == "www.noobchart.com" || host == "noobchart.com") {
+            var comps = URLComponents(url: parsed, resolvingAgainstBaseURL: false)
+            var items = comps?.queryItems ?? []
+            if let idx = items.firstIndex(where: { $0.name == "desktop_handoff" }) {
+                items[idx] = URLQueryItem(name: "desktop_handoff", value: nonce)
+            } else {
+                items.append(URLQueryItem(name: "desktop_handoff", value: nonce))
+            }
+            comps?.queryItems = items
+            targetStr = comps?.string ?? parsed.absoluteString
+        } else {
+            var comps = URLComponents(string: "https://www.noobchart.com/login")!
+            comps.queryItems = [
+                URLQueryItem(name: "desktop_handoff", value: nonce),
+                URLQueryItem(name: "next", value: resolvedNext)
+            ]
+            targetStr = comps.string ?? "https://www.noobchart.com/login?desktop_handoff=\(nonce)&next=%2Fchart"
+        }
+        guard let targetURL = URL(string: targetStr) else { return }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let now = Date()
+            let minGap: TimeInterval = isValidNonce(trimmedRaw) ? 0.45 : 1.2
+            guard now.timeIntervalSince(self.lastBrowserLaunchAt) >= minGap || self.loginNonce != nonce else { return }
+
+            self.stopLogin(clearMinted: false)
+            self.pendingDesktopLogin = nil
+            self.loginFlushRetries = 0
+            self.loginNonce = nonce
+            self.recordMintedNonce(nonce)
+            self.lastBrowserLaunchAt = now
+
+            // Ensure noobchart:// auth callback routes back to Worker 2 for this sign-in.
+            AppDelegate.shared?.ensureUrlSchemeRegisteredToSelf()
+
+            self.loginTask = Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                // Prepare single-use handoff + ephemeral 127.0.0.1:45110 listener before opening browser.
+                _ = try? await self.handoff("start", nonce)
+                if Task.isCancelled || self.loginNonce != nonce { return }
+                guard NSWorkspace.shared.open(targetURL) else {
+                    if !Task.isCancelled, let win = self.window {
+                        let alert = NSAlert()
+                        alert.messageText = "Could not open browser"
+                        alert.informativeText = "Please open https://www.noobchart.com/login in your default browser to sign in."
+                        _ = await alert.beginSheetModal(for: win)
                     }
-                    self.loginNonce = ""
-                    NSApp.activate(ignoringOtherApps:true)
-                    win.makeKeyAndOrderFront(nil)
                     return
                 }
-                throw URLError(.timedOut)
-            } catch {
-                guard !Task.isCancelled, let win=self?.window else { return }
-                let alert=NSAlert()
-                alert.messageText="Sign-in did not finish"
-                alert.informativeText="Try File → Sign In via Browser again. Keep this chart open until you return."
-                _ = await alert.beginSheetModal(for:win)
+                for _ in 0..<750 {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    if Task.isCancelled || self.loginNonce != nonce { return }
+                    guard let data = try? await self.handoff("take", nonce), !data.isEmpty else { continue }
+                    if Task.isCancelled || self.loginNonce != nonce { return }
+                    guard let tokens = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+                          tokens["nonce"] == nonce,
+                          let access = tokens["access_token"], !access.isEmpty,
+                          let refresh = tokens["refresh_token"], !refresh.isEmpty else { continue }
+                    AppDelegate.shared?.deliverDesktopLogin(
+                        accessToken: access,
+                        refreshToken: refresh,
+                        nonce: nonce,
+                        preferredController: self
+                    )
+                    return
+                }
+                if self.loginNonce == nonce {
+                    self.stopLogin()
+                }
             }
         }
     }
 
+    func pollAuthHandoffOnce() {
+        let nonce = loginNonce
+        guard !nonce.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            guard let self = self, self.loginNonce == nonce else { return }
+            guard let data = try? await self.handoff("take", nonce), !data.isEmpty else { return }
+            guard self.loginNonce == nonce,
+                  let tokens = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+                  tokens["nonce"] == nonce,
+                  let access = tokens["access_token"], !access.isEmpty,
+                  let refresh = tokens["refresh_token"], !refresh.isEmpty else { return }
+            AppDelegate.shared?.deliverDesktopLogin(
+                accessToken: access,
+                refreshToken: refresh,
+                nonce: nonce,
+                preferredController: self
+            )
+        }
+    }
+
+    func applyDesktopLogin(accessToken: String, refreshToken: String, nonce: String) {
+        stopLogin()
+        pendingDesktopLogin = (accessToken, refreshToken, nonce)
+        loginFlushRetries = 0
+        flushPendingDesktopLogin()
+    }
+
+    func syncSecondaryAfterPrimaryLogin() {
+        stopLogin()
+        pendingDesktopLogin = nil
+        webView.evaluateJavaScript("""
+        try {
+          document.querySelectorAll('.nc-modal-backdrop').forEach(function(el){ el.hidden = true; });
+          if (document.body) document.body.style.overflow = '';
+          window.location.reload();
+        } catch (_) {}
+        """, completionHandler: nil)
+    }
+
+    private func flushPendingDesktopLogin() {
+        guard !isFlushingLogin, let payload = pendingDesktopLogin else { return }
+        isFlushingLogin = true
+        let asyncFn = """
+        if (!['https://www.noobchart.com', 'https://noobchart.com'].includes(location.origin)) {
+          return { status: 'bad_origin', path: location.pathname || '' };
+        }
+        try {
+          document.querySelectorAll('.nc-modal-backdrop').forEach(function(el){ el.hidden = true; });
+          if (document.body) document.body.style.overflow = '';
+        } catch (_) {}
+        if (typeof window.__ncDesktopCompleteLogin !== 'function') {
+          return { status: 'missing', path: location.pathname || '' };
+        }
+        const ok = await window.__ncDesktopCompleteLogin(tokens);
+        try {
+          document.querySelectorAll('.nc-modal-backdrop').forEach(function(el){ el.hidden = true; });
+          if (document.body) document.body.style.overflow = '';
+        } catch (_) {}
+        let hasSession = false;
+        try {
+          for (let i = 0; i < window.localStorage.length; i++) {
+            const k = window.localStorage.key(i);
+            if (k && (k === 'noobchart_sb_auth_v1' || /^sb-.*-auth-token$/i.test(k))) {
+              const raw = window.localStorage.getItem(k);
+              if (raw && raw.includes(tokens.access_token)) {
+                hasSession = true;
+                break;
+              }
+            }
+          }
+        } catch (_) {}
+        return {
+          status: (ok && hasSession) ? 'ok' : (ok ? 'ok_unverified' : (hasSession ? 'ok' : 'failed')),
+          path: location.pathname || ''
+        };
+        """
+        let tokenDict: [String: String] = [
+            "access_token": payload.accessToken,
+            "refresh_token": payload.refreshToken,
+            "nonce": payload.nonce
+        ]
+        webView.callAsyncJavaScript(
+            asyncFn,
+            arguments: ["tokens": tokenDict],
+            in: nil,
+            in: .page
+        ) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isFlushingLogin = false
+                guard self.pendingDesktopLogin != nil else { return }
+                let dict = (try? result.get()) as? [String: Any]
+                let status = (dict?["status"] as? String) ?? "failed"
+                let curPath = (dict?["path"] as? String) ?? ""
+
+                if status == "ok" || status == "ok_unverified" {
+                    self.pendingDesktopLogin = nil
+                    self.loginFlushRetries = 0
+                    NSApp.activate(ignoringOtherApps: true)
+                    self.window?.makeKeyAndOrderFront(nil)
+                    AppDelegate.shared?.didCompletePrimaryDesktopLogin(from: self)
+                    return
+                }
+
+                if (status == "missing" || status == "bad_origin") && !curPath.hasPrefix("/chart") && curPath != "/login" {
+                    if let chartUrl = URL(string: "https://www.noobchart.com/chart") {
+                        self.loadChartURL(chartUrl, forceLive: false)
+                    }
+                    return
+                }
+
+                self.loginFlushRetries += 1
+                let maxRetries = (status == "missing") ? 14 : 6
+                if self.loginFlushRetries <= maxRetries {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                        self?.flushPendingDesktopLogin()
+                    }
+                } else {
+                    self.pendingDesktopLogin = nil
+                    self.loginFlushRetries = 0
+                    if let win = self.window {
+                        let alert = NSAlert()
+                        alert.messageText = "Sign-in did not finish"
+                        alert.informativeText = "Try File → Sign In via Browser again. Keep this chart open until you return."
+                        alert.beginSheetModal(for: win, completionHandler: nil)
+                    }
+                }
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if navigationAction.navigationType == .reload, navigationAction.targetFrame?.isMainFrame == true,
+           let url = navigationAction.request.url, ["www.noobchart.com","noobchart.com"].contains(url.host ?? ""),
+           ["/chart","/chart/"].contains(url.path), ChartWindowController.localChartShellData != nil {
+            decisionHandler(.cancel)
+            reloadChart()
+            return
+        }
+        if let url = navigationAction.request.url, navigationAction.targetFrame?.isMainFrame == true, isAuthUrl(url) {
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let alreadyNonce = comps?.queryItems?.first(where: { $0.name == "desktop_handoff" })?.value
+            let nextParam = comps?.queryItems?.first(where: { $0.name == "next" })?.value
+            if let nonce = alreadyNonce, isValidNonce(nonce) {
+                startExternalLogin(nonce: nonce, loginUrlString: url.absoluteString, nextPath: nextParam)
+            } else {
+                startExternalLogin(nextPath: nextParam)
+            }
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url, isAuthUrl(url) {
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let nextParam = comps?.queryItems?.first(where: { $0.name == "next" })?.value
+            startExternalLogin(nextPath: nextParam)
+            return nil
+        }
         if navigationAction.targetFrame == nil {
             let popup = ChartWindowController(url: navigationAction.request.url, configuration: configuration, isPopup: true)
             popup.showWindow(self)
@@ -406,7 +708,23 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static weak var shared: AppDelegate?
     private var controllers: [ChartWindowController] = []
+    private var completedAuthNonces: Set<String> = []
     private let defaultURL = URL(string: "https://www.noobchart.com/chart")!
+
+    func ensureUrlSchemeRegisteredToSelf() {
+        guard let schemeUrl = URL(string: "noobchart://auth") else { return }
+        let currentHandler = NSWorkspace.shared.urlForApplication(toOpen: schemeUrl)?.standardizedFileURL
+        let myBundle = Bundle.main.bundleURL.standardizedFileURL
+        if currentHandler == myBundle { return }
+        let lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        guard FileManager.default.isExecutableFile(atPath: lsreg) else { return }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: lsreg)
+        proc.arguments = ["-f", myBundle.path]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+    }
     private func purgeWebHttpCaches(completion: (() -> Void)? = nil) {
         URLCache.shared.removeAllCachedResponses()
         // Clear HTTP/JS/Fetch/Disk caches while preserving Cookies, LocalStorage, and IndexedDB login/workspace state.
@@ -428,10 +746,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let cachePath = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("com.noobchart.desktop.worker2/urlcache").path
         URLCache.shared = URLCache(memoryCapacity: 16 * 1024 * 1024, diskCapacity: 64 * 1024 * 1024, diskPath: cachePath)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.ensureUrlSchemeRegisteredToSelf()
+        }
         LocalEngineSupervisor.shared.start()
         buildMainMenu()
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            for wc in self.controllers {
+                wc.pollAuthHandoffOnce()
+            }
+        }
         openChartTab(inNewWindow: true)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            guard url.scheme?.lowercased() == "noobchart" else { continue }
+            var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            if (comps?.queryItems == nil || comps?.queryItems?.isEmpty == true),
+               let frag = comps?.fragment, !frag.isEmpty {
+                comps?.query = frag
+            }
+            let items = comps?.queryItems ?? []
+            let access = items.first(where: { $0.name == "access_token" })?.value ?? ""
+            let refresh = items.first(where: { $0.name == "refresh_token" })?.value ?? ""
+            let nonce = items.first(where: { $0.name == "nonce" })?.value ?? ""
+            guard !access.isEmpty, !refresh.isEmpty, nonce.count >= 8 else { continue }
+            DispatchQueue.main.async {
+                guard let initiator = self.controllers.first(where: { $0.hasMintedNonce(nonce) }) else { return }
+                self.deliverDesktopLogin(accessToken: access, refreshToken: refresh, nonce: nonce, preferredController: initiator)
+            }
+            break
+        }
+    }
+
+    func deliverDesktopLogin(accessToken: String, refreshToken: String, nonce: String, preferredController: ChartWindowController? = nil) {
+        NSApp.activate(ignoringOtherApps: true)
+        if !nonce.isEmpty && completedAuthNonces.contains(nonce) {
+            for wc in controllers { wc.stopLogin() }
+            (preferredController ?? controllers.first)?.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        if !nonce.isEmpty {
+            if completedAuthNonces.count >= 32 { completedAuthNonces.removeAll() }
+            completedAuthNonces.insert(nonce)
+        }
+        guard let primary = preferredController ?? controllers.first else { return }
+        for wc in controllers { wc.stopLogin() }
+        primary.window?.makeKeyAndOrderFront(nil)
+        primary.applyDesktopLogin(accessToken: accessToken, refreshToken: refreshToken, nonce: nonce)
+    }
+
+    func didCompletePrimaryDesktopLogin(from primary: ChartWindowController) {
+        for wc in controllers where wc !== primary {
+            wc.syncSecondaryAfterPrimaryLogin()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -442,22 +817,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         true
     }
 
+    func ensureWindowVisibleOnScreen(_ win: NSWindow) {
+        if win.isMiniaturized { win.deminiaturize(nil) }
+        let frame = win.frame
+        let onAnyScreen = NSScreen.screens.contains { screen in
+            let hit = screen.visibleFrame.intersection(frame)
+            return hit.width >= 80 && hit.height >= 80
+        }
+        if !onAnyScreen {
+            win.center()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag || controllers.isEmpty {
+            if let existing = controllers.first, let win = existing.window {
+                ensureWindowVisibleOnScreen(win)
+                existing.showWindow(nil)
+                win.makeKeyAndOrderFront(nil)
+            } else {
+                openChartTab(inNewWindow: true)
+            }
+        } else if let win = controllers.first(where: { $0.window?.isVisible == true })?.window ?? controllers.first?.window {
+            ensureWindowVisibleOnScreen(win)
+            win.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        return true
+    }
+
     func registerWindowController(_ wc: ChartWindowController) {
         wc.window?.delegate = self
         controllers.append(wc)
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow,
+              let wc = win.windowController as? ChartWindowController else { return }
+        wc.webView.layer?.contentsScale = win.backingScaleFactor
     }
 
     func windowWillClose(_ notification: Notification) {
         guard let closedWin = notification.object as? NSWindow else { return }
         if let wc = closedWin.windowController as? ChartWindowController {
             wc.stopLogin()
-            wc.webView.configuration.userContentController.removeScriptMessageHandler(forName: "ncDesktop")
+            if wc.shouldRemoveMessageHandlerOnClose {
+                wc.webView.configuration.userContentController.removeScriptMessageHandler(forName: "ncDesktop")
+            }
         }
         controllers.removeAll { $0.window === closedWin }
     }
 
     @objc func signIn(_ sender: Any?) {
-        controllers.first(where: { $0.webView == currentWebView() })?.browserLogin()
+        (controllers.first(where: { $0.webView == currentWebView() }) ?? controllers.first)?.startExternalLogin()
     }
 
     @objc func newTab(_ sender: Any?) {
@@ -466,7 +878,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func newWindow(_ sender: Any?) {
         let winId = "m\(Int(Date().timeIntervalSince1970 * 1000))"
-        let url = URL(string: "https://www.noobchart.com/chart?nc_win=\(winId)&global_sync=0")
+        let url = URL(string: "https://www.noobchart.com/chart?nc_win=\(winId)")
         openChartTab(inNewWindow: true, customURL: url)
     }
 
@@ -475,25 +887,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func reloadPage(_ sender: Any?) {
-        purgeWebHttpCaches { [weak self] in
-            self?.currentWebView()?.reloadFromOrigin()
-        }
+        currentController()?.reloadChart()
     }
 
     @objc func hardReloadPage(_ sender: Any?) {
-        currentWebView()?.reloadFromOrigin()
+        guard let wc = currentController() else { return }
+        purgeWebHttpCaches { [weak wc] in wc?.reloadChart() }
     }
 
     @objc func showAbout(_ sender: Any?) {
-        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.24"
+        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.50"
         let alert = NSAlert()
         alert.messageText = "NoobChart Worker 2 (Intel x86_64)"
-        alert.informativeText = "Version \(ver)\nHybrid Native macOS WebKit/Metal + Local Mac SSD Bar Cache Engine."
+        alert.informativeText = "Version \(ver)\nHybrid Native macOS WebKit/Metal + Instant Local Shell + SSD Bar Cache Engine."
         alert.runModal()
     }
 
+    private func currentController() -> ChartWindowController? {
+        (NSApp.keyWindow?.windowController as? ChartWindowController) ?? controllers.first
+    }
+
     private func currentWebView() -> WKWebView? {
-        (NSApp.keyWindow?.windowController as? ChartWindowController)?.webView
+        currentController()?.webView
     }
 
     func openChartTab(inNewWindow: Bool, customURL: URL? = nil) {
@@ -501,11 +916,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         registerWindowController(wc)
         if !inNewWindow, let keyWin = NSApp.keyWindow, let tabWin = wc.window {
             keyWin.addTabbedWindow(tabWin, ordered: .above)
+            ensureWindowVisibleOnScreen(tabWin)
             tabWin.makeKeyAndOrderFront(nil)
         } else {
+            if let win = wc.window { ensureWindowVisibleOnScreen(win) }
             wc.showWindow(nil)
             wc.window?.makeKeyAndOrderFront(nil)
         }
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func buildMainMenu() {

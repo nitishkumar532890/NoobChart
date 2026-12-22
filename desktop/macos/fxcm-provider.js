@@ -1,11 +1,324 @@
 (function(){
   if (!window.__NC_DESKTOP__ || !location.pathname.startsWith('/chart') || window.__w2fx) return;
   window.__w2fx=true;
+  let sharedBackendState=[
+    {id:'fxcm',label:'FXCM',source:'Altare Amsterdam',phase:'connecting'},
+  ];
+  function mountBackend(cfg){
   const call=(op,p={})=>window.__ncNativeCall('fxcm',{op,...p},20000);
   const catalog=new Map(), quotes=new Map(), subs=new Map(), heads=new Map(), delivered=new Map();
+  const barMemo=new Map(), noDataMemo=new Map(), lastBarFallback=new Map(), liveReady=new Set(), keyEmitAt=new Map(), subscribedAt=new Map();
+  const dailyRefs=new Map(), dailyInflight=new Set();
+  let barFallbackBusy=false, warmTimer=0, warmQueue=[], warmKey='';
   const tfs=['1','2','3','5','15','30','60','120','240','D','W','M'];
-  let phase='connecting',seq=0,workspace,fetching,controller,timer,busy=false;
-  const tfName=t=>({ '1D':'D','1W':'W','1M':'M','1h':'60','2h':'120','4h':'240' }[t] || String(t).replace(/m$/,''));
+  const nativeTfSet=new Set(tfs);
+  const customRawMemo=new Map();
+  let phase='connecting',seq=0,workspace,fetching,controller,timer,busy=false,prefetchedKey='',failStreak=0,lastPollAt=0,lastEmitAt=0;
+  function parseTf(raw,symbol=''){
+    const orig=String(raw??'').trim();
+    if(!orig)return null;
+    const upper=orig.toUpperCase();
+    const isUsEq=symbol?hours?.resolveSymbolSession?.(symbol,sessionType(symbol))?.schedule==='us_equity'||/\.(US|EXT)$/i.test(symbol):false;
+    const make=(canonical,unit,count,mins,bucketMs,native=false,baseTf=canonical,ratio=1)=>({canonical,unit,count,mins,bucketMs,native,baseTf,ratio});
+    if(upper==='D'||upper==='1D')return make('D','D',1,1440,86400000,true,'D',1);
+    if(upper==='W'||upper==='1W')return make('W','W',1,10080,604800000,true,'W',1);
+    if(upper==='Y'||upper==='1Y')return make('12M','MO',12,518400,12*2592000000,false,'M',12);
+    const m=/^(\d*)\s*([a-zA-Z]*)$/.exec(orig);
+    if(!m)return null;
+    const num=m[1]?parseInt(m[1],10):1;
+    if(!Number.isFinite(num)||num<1)return null;
+    const u=m[2]||'m',uLow=u.toLowerCase();
+    // Check Month BEFORE minute so '3M' is 3 months while '3m' is 3 minutes.
+    if(u==='M'||uLow==='mo'||uLow==='mos'||uLow==='mon'||uLow==='month'||uLow==='months'){
+      if(num>120)return null;
+      return num===1
+        ?make('M','MO',1,43200,2592000000,true,'M',1)
+        :make(num+'M','MO',num,num*43200,num*2592000000,false,'M',num);
+    }
+    if(uLow==='y'||uLow==='yr'||uLow==='yrs'||uLow==='year'||uLow==='years'){
+      const months=num*12;if(months>120)return null;
+      return make(months+'M','MO',months,months*43200,months*2592000000,false,'M',months);
+    }
+    if(uLow==='s'||uLow==='sec'||uLow==='secs'||uLow==='second'||uLow==='seconds')return null;
+    if(uLow==='w'||uLow==='wk'||uLow==='wks'||uLow==='week'||uLow==='weeks'){
+      if(num>104)return null;
+      return num===1
+        ?make('W','W',1,10080,604800000,true,'W',1)
+        :make(num+'W','W',num,num*10080,num*604800000,false,'W',num);
+    }
+    let mins=0;
+    if(u===''||uLow==='m'||uLow==='min'||uLow==='mins'||uLow==='minute'||uLow==='minutes')mins=num;
+    else if(uLow==='h'||uLow==='hr'||uLow==='hrs'||uLow==='hour'||uLow==='hours')mins=num*60;
+    else if(uLow==='d'||uLow==='day'||uLow==='days')mins=num*1440;
+    else return null;
+    if(mins<1||mins>432000)return null;
+    const canon=String(mins);
+    if(nativeTfSet.has(canon))return make(canon,'M',mins,mins,mins*60000,true,canon,1);
+    if(mins===1440)return make('D','D',1,1440,86400000,true,'D',1);
+    if(mins===10080)return make('W','W',1,10080,604800000,true,'W',1);
+    if(mins>10080&&mins%10080===0){
+      const wk=mins/10080;if(wk>104)return null;
+      return make(wk+'W','W',wk,mins,wk*604800000,false,'W',wk);
+    }
+    if(mins>1440&&mins%1440===0){
+      const dy=mins/1440;
+      return make(canon,'D',dy,mins,dy*86400000,false,'D',dy);
+    }
+    const divisors=isUsEq?[30,15,5,3,2,1]:[60,30,15,5,3,2,1];
+    const baseNum=divisors.find(d=>d<mins&&mins%d===0)||1;
+    return make(canon,'M',mins,mins,mins*60000,false,String(baseNum),Math.max(1,Math.round(mins/baseNum)));
+  }
+  const tfName=t=>{
+    const spec=parseTf(t);
+    return spec?spec.canonical:String(t??'').trim();
+  };
+  const tfStepMs=tf=>{
+    const spec=parseTf(tf);
+    if(spec)return spec.bucketMs;
+    return ({D:86400000,W:604800000,M:2592000000}[tf] || (Number(tf)||15)*60000);
+  };
+  function savedCustomTimeframes(){
+    try{
+      if(typeof localStorage==='undefined')return [];
+      const raw=JSON.parse(localStorage.getItem('noobchart_custom_tfs_v1')||'[]');
+      if(!Array.isArray(raw))return [];
+      const out=[];
+      for(const item of raw){
+        const spec=parseTf(item);
+        if(spec&&!out.includes(spec.canonical))out.push(spec.canonical);
+      }
+      return out;
+    }catch{return [];}
+  }
+  const hours=window.__ncW2Calendar;
+  const nyFmt=(()=>{try{return new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',hourCycle:'h23'})}catch{return null}})();
+  const nyOffsetCache=new Map();
+  function nyTradingMs(ms){
+    const hr=Math.floor(ms/3600000);
+    let offset=nyOffsetCache.get(hr);
+    if(offset===undefined){
+      if(!nyFmt)offset=2*3600000;
+      else{
+        const parts=nyFmt.formatToParts(new Date(hr*3600000));
+        let y=0,m=0,d=0,h=0;
+        for(const p of parts){
+          if(p.type==='year')y=+p.value;
+          else if(p.type==='month')m=+p.value;
+          else if(p.type==='day')d=+p.value;
+          else if(p.type==='hour')h=(+p.value)%24;
+        }
+        offset=Date.UTC(y,m-1,d,h)-hr*3600000+7*3600000;
+      }
+      if(nyOffsetCache.size>256)nyOffsetCache.delete(nyOffsetCache.keys().next().value);
+      nyOffsetCache.set(hr,offset);
+    }
+    return ms+offset;
+  }
+  const fxcmMonthIdx=ms=>{const d=new Date(nyTradingMs(ms));return d.getUTCFullYear()*12+d.getUTCMonth()};
+  const fxcmDayIdx=ms=>Math.floor(nyTradingMs(ms)/86400000);
+  const fxcmWeekIdx=ms=>Math.floor((nyTradingMs(ms)+86400000-345600000)/604800000);
+  const brokerBarKey=(ms,tf)=>tf==='M'?fxcmMonthIdx(ms):tf==='W'?fxcmWeekIdx(ms):tf==='D'?fxcmDayIdx(ms):0;
+  function customBucketTime(ms,spec,symbol=''){
+    if(!spec||!Number.isFinite(ms))return ms;
+    if(spec.unit==='MO'){
+      const g=Math.floor(fxcmMonthIdx(ms)/spec.count)*spec.count;
+      return Date.UTC(Math.floor(g/12),g%12,1);
+    }
+    if(hours?.computeSessionBarBucket){
+      return hours.computeSessionBarBucket(ms,spec.bucketMs,symbol,sessionType(symbol));
+    }
+    if(spec.unit==='W'){
+      const span=spec.count*604800000;
+      return Math.floor((ms-345600000)/span)*span+345600000;
+    }
+    if(spec.unit==='D'){
+      const dayIdx=fxcmDayIdx(ms);
+      const grp=Math.floor(dayIdx/spec.count)*spec.count;
+      return grp*86400000-2*3600000;
+    }
+    const tms=nyTradingMs(ms),dayStart=Math.floor(tms/86400000)*86400000,off=tms-ms;
+    return dayStart+Math.floor((tms-dayStart)/spec.bucketMs)*spec.bucketMs-off;
+  }
+  function aggregateCustomBars(rawRows,spec,symbol,dropLeftPartial=false){
+    const raw=cleanBars(rawRows,spec?.baseTf,symbol);
+    if(!raw.length||!spec)return [];
+    if(spec.native)return raw;
+    const buckets=new Map();
+    for(const b of raw){
+      const key=customBucketTime(b.time,spec,symbol);
+      const cur=buckets.get(key);
+      if(!cur){
+        buckets.set(key,{time:key,open:b.open,high:b.high,low:b.low,close:b.close,volume:Number(b.volume||0)});
+      }else{
+        cur.high=Math.max(cur.high,b.high);
+        cur.low=Math.min(cur.low,b.low);
+        cur.close=b.close;
+        cur.volume+=Number(b.volume||0);
+      }
+    }
+    const out=[...buckets.values()].sort((a,b)=>a.time-b.time);
+    if(dropLeftPartial&&out.length>1&&out[0].time<raw[0].time)out.shift();
+    return out;
+  }
+  function rememberCustomRaw(key,rows){
+    if(!rows?.length)return;
+    customRawMemo.delete(key);
+    customRawMemo.set(key,{rows:rows.slice(-4500),at:Date.now()});
+    if(customRawMemo.size>12)customRawMemo.delete(customRawMemo.keys().next().value);
+  }
+  function deriveBarsFrom1m(rows,mult){
+    if(!Array.isArray(rows)||!rows.length||mult<=1)return [];
+    const ms=mult*60000,out=[];
+    for(const b of rows){
+      const time=Math.floor(b.time/ms)*ms,last=out.at(-1);
+      if(last?.time===time){
+        last.high=Math.max(last.high,b.high);
+        last.low=Math.min(last.low,b.low);
+        last.close=b.close;
+        last.volume=Number(last.volume||0)+Number(b.volume||0);
+      }else out.push({...b,time});
+    }
+    if(out.length>1&&out[0].time<rows[0].time)out.shift();
+    return out;
+  }
+  function mergeMissingMonths(monthly,daily){
+    if(!Array.isArray(monthly)||!monthly.length||!Array.isArray(daily)||!daily.length)return monthly||[];
+    const present=new Set(monthly.map(b=>fxcmMonthIdx(b.time)));
+    const byMonth=new Map();
+    for(const b of daily){
+      const k=fxcmMonthIdx(b.time);
+      if(present.has(k))continue;
+      const g=byMonth.get(k);
+      if(g)g.push(b);else byMonth.set(k,[b]);
+    }
+    if(!byMonth.size)return monthly;
+    const minM=fxcmMonthIdx(monthly[0].time),maxM=fxcmMonthIdx(monthly.at(-1).time);
+    const added=[];
+    for(const [k,group] of byMonth){
+      if(k<=minM||k>=maxM||!group.length)continue;
+      group.sort((a,b)=>a.time-b.time);
+      if(cfg.primary){
+        const prev=daily.filter(b=>fxcmMonthIdx(b.time)===k-1).at(-1);
+        const next=daily.find(b=>fxcmMonthIdx(b.time)===k+1);
+        if(!prev||!next||group.length<12||
+          [...group,next].some((b,i)=>b.time-(group[i-1]||prev).time>6*86400000))continue;
+      }
+      added.push({
+        time:group[0].time,
+        open:group[0].open,
+        high:Math.max(...group.map(x=>x.high)),
+        low:Math.min(...group.map(x=>x.low)),
+        close:group.at(-1).close,
+        volume:group.reduce((s,x)=>s+Number(x.volume||0),0),
+      });
+    }
+    return added.length?cleanBars(monthly.concat(added)):monthly;
+  }
+  function recordDailyRef(ticker,rows){
+    if(!Array.isArray(rows)||!rows.length)return;
+    const last=rows.at(-1),prev=rows.length>=2?rows.at(-2):null;
+    const prevClose=prev&&Number.isFinite(prev.close)&&prev.close>0?prev.close:Number.isFinite(last?.open)&&last.open>0?last.open:null;
+    if(!prevClose)return;
+    dailyRefs.set(ticker,{prevClose,at:Date.now()});
+    const q=quotes.get(ticker);
+    if(controller&&Number.isFinite(q?.bid)){
+      const pct=((q.bid-prevClose)/prevClose)*100;
+      controller._mergeQuotePrice?.(cfg.prefix+ticker,q.bid,pct,prevClose);
+      controller.scheduleStreamEmit?.();
+    }
+  }
+  function ensureDailyRef(ticker){
+    if(!controller?.visible||!ticker||!catalog.has(ticker)||dailyInflight.size>=1||dailyInflight.has(ticker))return;
+    const hit=dailyRefs.get(ticker);
+    if(hit&&Date.now()-hit.at<900000)return;
+    const dMemo=barMemo.get(ticker+':D:0');
+    if(dMemo?.rows?.length){
+      recordDailyRef(ticker,dMemo.rows);
+      if(Date.now()-dMemo.at<600000)return;
+    }
+    dailyInflight.add(ticker);
+    void call(cfg.primary?'warm':'bars',{symbol:ticker,tf:'D',to:'0',limit:'300'}).then(res=>{
+      const rows=cleanBars(res?.bars||[]);
+      if(rows.length){
+        rememberMemo(ticker+':D:0',rows);
+        recordDailyRef(ticker,rows);
+      }
+    }).catch(()=>{}).finally(()=>dailyInflight.delete(ticker));
+  }
+  async function repairMonthlyGaps(symbol,rows){
+    if(!Array.isArray(rows)||rows.length<2)return rows;
+    const nowIdx=fxcmMonthIdx(Date.now());
+    let hasRecentGap=false;
+    for(let i=1;i<rows.length;i++){
+      const pm=fxcmMonthIdx(rows[i-1].time),nm=fxcmMonthIdx(rows[i].time);
+      if(nm-pm>1&&nm>=nowIdx-16){hasRecentGap=true;break;}
+    }
+    if(!hasRecentGap)return rows;
+    let dRows=barMemo.get(symbol+':D:0')?.rows;
+    if(!dRows?.length){
+      try{
+        const res=await call('bars',{symbol,tf:'D',to:'0',limit:'300'});
+        dRows=cleanBars(res?.bars||[]);
+        if(dRows.length){rememberMemo(symbol+':D:0',dRows);recordDailyRef(symbol,dRows);}
+      }catch{}
+    }
+    return dRows?.length?mergeMissingMonths(rows,dRows):rows;
+  }
+
+  function isPhantomStub(b){
+    if(!b||!Number.isFinite(b.time)||!Number.isFinite(b.open)||!Number.isFinite(b.high)||!Number.isFinite(b.low)||!Number.isFinite(b.close))return false;
+    if(Number(b.volume||0)>0)return false;
+    if(!(b.high===b.low&&b.open===b.close&&b.open===b.high))return false;
+    const d=new Date(b.time),dow=d.getUTCDay(),hr=d.getUTCHours(),min=d.getUTCMinutes();
+    return (dow===5&&hr>=22)||dow===6||(dow===0&&(hr<21||(hr===21&&min<55)));
+  }
+
+  function isCorruptedClosedOrSpikeBar(b, tf='', symbol='', prev=null){
+    if(!b||!Number.isFinite(b.time)||!Number.isFinite(b.open)||!Number.isFinite(b.high)||!Number.isFinite(b.low)||!Number.isFinite(b.close))return false;
+    if(Number(b.volume||0)>0)return false;
+    const tfStr=String(tf||'');
+    const isIntraday=!['D','W','M'].includes(tfStr);
+    const isCrypto=/^(BTC|ETH|LTC|SOL|XRP|BCH|ADA|DOT|LINK|AVAX|DOGE)/i.test(String(symbol||''));
+    const d=new Date(b.time),dow=d.getUTCDay();
+    if(isIntraday&&dow===6){
+      const rngPct=b.high>0?(b.high-b.low)/b.high:0;
+      if(!isCrypto||rngPct>0.10)return true;
+    }
+    if(prev&&Number.isFinite(prev.close)&&prev.close>0){
+      const openJump=Math.abs(b.open-prev.close)/prev.close;
+      const closeSnap=Math.abs(b.close-prev.close)/prev.close;
+      if(tfStr!=='M'&&(b.open===b.low||b.open===b.high)&&openJump>0.25&&closeSnap<0.05)return true;
+      if(isIntraday&&(b.open===b.low||b.open===b.high)&&openJump>0.20&&closeSnap<0.03)return true;
+      const isFlat=b.open===b.close&&b.high===b.low&&b.open===b.high;
+      if(tfStr!=='M'&&isFlat&&Math.abs(b.close-prev.close)/prev.close>0.20)return true;
+    }
+    return false;
+  }
+  function isOutlierFlatBar(b,ref){
+    if(!b||!(ref>0)||Number(b.volume||0)>0)return false;
+    const isFlat=b.open===b.close&&b.high===b.low&&b.open===b.high;
+    return isFlat&&Math.abs(b.close-ref)/ref>0.20;
+  }
+
+  function cleanBars(rows,tf='',symbol=''){
+    if(!Array.isArray(rows)||!rows.length)return [];
+    const byTime=new Map();
+    for(const b of rows){
+      if(!b||!Number.isFinite(b.time)||!Number.isFinite(b.open)||!Number.isFinite(b.close))continue;
+      const hi=Number.isFinite(b.high)?Math.max(b.high,b.open,b.close):Math.max(b.open,b.close);
+      const lo=Number.isFinite(b.low)?Math.min(b.low,b.open,b.close):Math.min(b.open,b.close);
+      byTime.set(b.time,hi===b.high&&lo===b.low?b:{...b,high:hi,low:lo});
+    }
+    const sorted=[...byTime.values()].sort((a,b)=>a.time-b.time);
+    const out=[];
+    for(const b of sorted){
+      if(isCorruptedClosedOrSpikeBar(b,tf,symbol,out.at(-1)||null))continue;
+      out.push(b);
+    }
+    while(out.length>0&&isPhantomStub(out[out.length-1]))out.pop();
+    return out;
+  }
+
   function info(ticker){
     const sym=catalog.get(ticker),digits=sym?.digits??5;
     const type=/^(BTC|ETH|LTC|SOL|XRP|BCH|ADA|DOT|LINK|AVAX|DOGE)/.test(ticker)?'crypto':
@@ -13,26 +326,29 @@
       /^(XAU|XAG|USOIL|UKOIL|NGAS|COPPER)/.test(ticker)?'commodity':
       sym?.name.includes('/')?'forex':'cfd';
     const session=hours?.resolveSymbolSession(ticker,type==='crypto'?'fx_1700':type);
-    return {ticker,description:(sym?.name||ticker)+' · FXCM Demo',digits,decimals:digits,mintick:10**(-digits),
+    return {ticker,description:(sym?.name||ticker)+' · '+cfg.label,digits,decimals:digits,mintick:10**(-digits),
       type,timezone:session?.timezone||'America/New_York',session:session?.session||'1700-1700',volume:true};
   }
+  function brokerTag(){return cfg.tag;}
+  let lastAttach=0;
   function attach(){
+    lastAttach=Date.now();
     const ws=window.__ncActiveWorkspace;
     if(ws?.feed?.registerProvider&&ws!==workspace){
       workspace=ws;
-      Promise.resolve(ws.feed.registerProvider('fxcm',provider)).catch(()=>{workspace=null});
+      Promise.resolve(ws.feed.registerProvider(cfg.id,provider)).catch(()=>{workspace=null});
     }
     const ctrl=window.__ncWatchlistCtrl;
-    if(ctrl&&catalog.size&&(controller!==ctrl||!ctrl.csvItems?.some(x=>x.feed==='fxcm'))){
+    if(ctrl&&catalog.size&&(controller!==ctrl||!ctrl.csvItems?.some(x=>x.feed===cfg.id))){
       controller=ctrl;
       const preferred=['EURUSD','GBPUSD','USDJPY','XAUUSD','BTCUSD','ETHUSD','NAS100','US30','SPX500'];
       const rank=k=>preferred.includes(k)?preferred.indexOf(k):preferred.length;
-      const rows=[...catalog.keys()].sort((a,b)=>rank(a)-rank(b)||a.localeCompare(b)).map(k=>({symbol:'FXCM:'+k,name:info(k).description,tag:'FXCM',feed:'fxcm',type:info(k).type}));
-      ctrl.csvItems=rows.concat((ctrl.csvItems||[]).filter(x=>x.feed!=='fxcm'));
+      const rows=[...catalog.keys()].sort((a,b)=>rank(a)-rank(b)||a.localeCompare(b)).map(k=>({symbol:cfg.prefix+k,name:info(k).description,tag:brokerTag(),feed:cfg.id,type:info(k).type}));
+      ctrl.csvItems=rows.concat((ctrl.csvItems||[]).filter(x=>x.feed!==cfg.id));
       ctrl.emit?.();
     }
-    if(window.__ncSymbolSearchOpen)installFilter();
-    for(const {chart} of ws?.cells?.()||[]){restoreLegacy(chart);status(chart)}
+    if(cfg.primary&&window.__ncSymbolSearchOpen)installFilter();
+    for(const {chart} of ws?.cells?.()||[]){if(cfg.primary)restoreLegacy(chart);status(chart)}
   }
   // The shared site can restore an archived desktop symbol. Migrate only a
   // matching instrument, leaving history and broker-specific drawing keys intact.
@@ -45,7 +361,6 @@
     Promise.resolve(chart.setMarket({symbol:'FXCM:'+ticker})).catch(()=>{}).finally(()=>migrating.delete(chart));
   }
   const migrating=new WeakSet();
-  const hours=window.__ncW2Calendar;
   const statusCache=new Map();
   function marketState(ticker,now){
     const old=statusCache.get(ticker);
@@ -57,28 +372,72 @@
   function sessionType(ticker){
     return info(ticker).type==='crypto'?'fx_1700':info(ticker).type;
   }
+  function updateStatusAvatar(cell,symbol,enabled){
+    const avatar=cell?.querySelector?.('.vela-sl-avatar');
+    if(!avatar)return;
+    const iconLib=window.__ncSymbolIcons;
+    if(iconLib?.applyAvatar){
+      if(enabled){
+        const ticker=symbol.slice(cfg.prefix.length).toUpperCase();
+        avatar.dataset.fxcmBadge=ticker;
+        avatar.dataset.fxcmOwner=cfg.id;
+      }else if(avatar.dataset.fxcmOwner===cfg.id){
+        delete avatar.dataset.fxcmBadge;delete avatar.dataset.fxcmOwner;
+      }
+      iconLib.applyAvatar(avatar,symbol);
+      return;
+    }
+    if(!enabled){
+      if(avatar.dataset.fxcmBadge&&(!avatar.dataset.fxcmOwner||avatar.dataset.fxcmOwner===cfg.id)){
+        avatar.innerHTML=avatar.dataset.fxcmOrigHtml||'';
+        avatar.style.cssText=avatar.dataset.fxcmOrigStyle||'';
+        delete avatar.dataset.fxcmBadge;delete avatar.dataset.fxcmOwner;delete avatar.dataset.fxcmOrigHtml;delete avatar.dataset.fxcmOrigStyle;
+      }
+      return;
+    }
+    const ticker=symbol.slice(cfg.prefix.length).toUpperCase();
+    if(avatar.dataset.fxcmBadge===ticker&&avatar.dataset.fxcmOwner===cfg.id)return;
+    if(!avatar.dataset.fxcmBadge){
+      avatar.dataset.fxcmOrigHtml=avatar.innerHTML;
+      avatar.dataset.fxcmOrigStyle=avatar.getAttribute('style')||'';
+    }
+    avatar.dataset.fxcmBadge=ticker;
+    avatar.dataset.fxcmOwner=cfg.id;
+    // Self-backed inline SVG fallback (circle baked inside SVG so CSS resets can never strip the fill).
+    avatar.style.cssText='width:18px;height:18px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;flex:none;background:transparent;padding:0;overflow:hidden;';
+    const short=ticker.replace(/(SPOT|USD|USDT|\.EXT|\.US)$/g,'').slice(0,2)||ticker.slice(0,2)||'FX';
+    const bg=/^(XAU|GOLD|PAXG)/.test(ticker)?'#f59e0b':/^(XAG|SILVER)/.test(ticker)?'#64748b':/^BTC/.test(ticker)?'#F7931A':/^ETH/.test(ticker)?'#627EEA':'#2563EB';
+    avatar.innerHTML='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="18" height="18" style="display:block"><circle cx="12" cy="12" r="11" fill="'+bg+'"/><text x="12" y="15.5" text-anchor="middle" fill="#fff" font-family="system-ui,sans-serif" font-size="9" font-weight="700">'+short+'</text></svg>';
+  }
   function status(c){
     const renderer=c?.renderer?.renderer||c?.renderer;
     const cell=renderer?.wrapper?.closest?.('.vela-cell');
+    const symbol=c.market?.symbol||'',upper=symbol.toUpperCase();
+    const isFxcm=upper.startsWith(cfg.prefix),ticker=symbol.slice(cfg.prefix.length).toUpperCase();
+    updateStatusAvatar(cell,symbol,isFxcm);
+    const metaEl=cell?.querySelector?.('.vela-sl-meta');
+    if(isFxcm&&metaEl&&/\bFXCM Demo\b/i.test(metaEl.textContent||'')){
+      metaEl.textContent=metaEl.textContent.replace(/\bFXCM Demo\b/gi,'FXCM');
+    }
     const icon=cell?.querySelector('.vela-sl-market');
     if(!icon)return;
-    const symbol=c.market?.symbol||'',ticker=symbol.slice(5).toUpperCase();
-    const enabled=/^FXCM:/i.test(symbol)&&!c.replay?.state?.active;
+    const enabled=isFxcm&&!c.replay?.state?.active;
     let alt=cell.querySelector('[data-fxcm-status]');
+    if(!enabled&&alt&&alt.dataset.fxcmStatus&&alt.dataset.fxcmStatus!==cfg.id)return;
     const q=quotes.get(ticker),now=Date.now();
     const live=phase==='ready'&&q&&Math.abs(now-q.time)<15000;
     // The hosted chart treats all BTC pairs as 24/7. FXCM trades crypto CFDs in sessions.
     const closed=enabled&&!live&&['closed','holiday'].includes(marketState(ticker,now));
-    const state=!enabled?'':phase!=='ready'?'Feed offline':closed?'Market Closed':q&&now-q.time>60000?'Delayed quote':'';
+    const state=!enabled?'':phase!=='ready'?'Feed offline':closed?'Market Closed':q&&now-q.time>60000?'Delayed quote — live ticks stalled':'';
     if(!state||(closed&&icon.dataset.status==='closed')){
       if(alt){alt.remove();icon.style.removeProperty('display')}
       return;
     }
     if(!alt){
-      alt=document.createElement('span');alt.dataset.fxcmStatus='1';
+      alt=document.createElement('span');alt.dataset.fxcmStatus=cfg.id;
       alt.style.cssText='display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:50%;font:600 11px system-ui;cursor:help';
       icon.after(alt);
-    }
+    }else alt.dataset.fxcmStatus=cfg.id;
     icon.style.setProperty('display','none','important');
     if(alt.title===state)return;
     alt.title=state;alt.setAttribute('aria-label',state);
@@ -94,11 +453,13 @@
     const peer=[...dialog.querySelectorAll('button')].find(b=>b.textContent.trim()==='BlackBull');
     if(!peer)return false;
     const group=peer.parentElement,all=group.firstElementChild;
+    const statusText=p=>p==='ready'?'Ready':p==='connecting'?'Connecting':p==='loading'?'Loading':p;
+    const summary=sharedBackendState.map(b=>b.label+' ('+b.source+'): '+statusText(b.phase)).join(' | ');
     const found=group.querySelector('[data-fxcm]');
-    const hint=phase==='ready'?'FXCM Demo · '+catalog.size+' symbols':phase==='unpaired'?'FXCM feed is not paired on this Mac':'FXCM · '+phase;
+    const hint=phase==='ready'?cfg.label+' · '+catalog.size+' symbols · '+summary:phase==='unpaired'?'FXCM feed is not paired on this Mac':cfg.label+' · '+phase;
     if(found){if(found.title!==hint)found.title=hint;return true}
     const chip=peer.cloneNode(false);
-    chip.dataset.fxcm='1';chip.textContent='FXCM';chip.title=hint;
+    chip.dataset.fxcm='1';chip.textContent=cfg.label;chip.title=hint;
     const inactive=[...group.children].find(b=>b.className.includes('border-'))?.className;
     const active=[...group.children].find(b=>!b.className.includes('border-'))?.className;
     const selected=()=>/^FXCM:/i.test(input.value);
@@ -123,6 +484,24 @@
       const term=input.value.trim().replace(/^[^:]+:/,'').replaceAll('/','');
       all.click();search('FXCM:'+term);
     });
+    // Start one likely chart load only after the pointer rests on a result.
+    // Passing over a list while scrolling must not flood the SDK.
+    let hover, lastPrefetch=0;
+    dialog.addEventListener('pointerover',e=>{
+      clearTimeout(hover);
+      const row=e.target.closest?.('button');
+      if(!row||!row.textContent.includes('· FXCM'))return;
+      const symbol=(row.querySelector(':scope > div span.font-mono')||row.querySelector('span.font-mono'))?.textContent.trim().toUpperCase();
+      if(!symbol||!catalog.has(symbol))return;
+      hover=setTimeout(()=>{
+        const market=workspace?.active?.chart?.market;
+        const spec=parseTf(market?.timeframe,cfg.prefix+symbol);
+        if(!row.isConnected||!row.matches(':hover')||document.hidden||
+           !spec?.native||market.symbol===cfg.prefix+symbol||Date.now()-lastPrefetch<1800)return;
+        lastPrefetch=Date.now();
+        void call('bars',{symbol,tf:spec.canonical,to:'0'}).catch(()=>{});
+      },220);
+    });
     peer.after(chip);
     new MutationObserver(paint).observe(input.parentElement,{childList:true});
     paint();return true;
@@ -132,121 +511,747 @@
       if(label.textContent.startsWith('24/7 Brokers (Exness'))label.textContent='Broker connections';
     }
   }
-  window.addEventListener('keydown',e=>{
-    if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k')setTimeout(updateCommands,100);
-  },true);
-  window.addEventListener('click',e=>{
-    if(e.target.closest?.('button')?.textContent?.includes('Search'))setTimeout(updateCommands,100);
-  },true);
-  window.addEventListener('noobchart:open-symbol-search',()=>{
-    let attempts=0;
-    function check(){if(!installFilter()&&++attempts<30)setTimeout(check,35)}
-    setTimeout(check,0);
-  });
+  if(cfg.primary){
+    window.addEventListener('keydown',e=>{
+      if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k')setTimeout(updateCommands,100);
+    },true);
+    window.addEventListener('click',e=>{
+      if(e.target.closest?.('button')?.textContent?.includes('Search'))setTimeout(updateCommands,100);
+    },true);
+    window.addEventListener('noobchart:open-symbol-search',()=>{
+      let attempts=0;
+      function check(){if(!installFilter()&&++attempts<30)setTimeout(check,35)}
+      setTimeout(check,0);
+    });
+  }
   async function list(){
     if(catalog.size)return;
     if(!fetching)fetching=(async()=>{
       const res=await call('symbols');
       phase=res?.phase||'offline';
+      if(Array.isArray(res?.backends))sharedBackendState=res.backends;
       if(phase!=='ready')return;
       for(const s of res.symbols)catalog.set(s.ticker,s);
       workspace=null;
     })().finally(()=>fetching=null);
     await fetching;
   }
-  function bucket(t,tf){
-    if(tf==='M'){const d=new Date(t);return Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),1)}
-    const interval=({W:10080,D:1440}[tf]||Number(tf))*60000;
-    const anchor=tf==='W'?345600000:0;
-    return Math.floor((t-anchor)/interval)*interval+anchor;
+  function yieldHistoryBatch(){
+    const r=workspace?.active?.chart?.renderer;
+    if(!r||typeof performance==='undefined')return;
+    const busy=performance.now()<((r?.renderer||r)?.__ncInteractionUntil||0);
+    // A hidden WebView may suspend animation frames indefinitely.
+    return new Promise(resolve=>setTimeout(resolve,busy?32:0));
   }
-  function push(q){
-    if(!Number.isFinite(q.bid)||q.bid<=0||q.time>Date.now()+2500||Date.now()-q.time>60000)return;
+  function rememberMemo(key,rows,complete=false){
+    if(!rows.length)return;
+    barMemo.delete(key);
+    barMemo.set(key,{rows,at:Date.now(),complete:Boolean(complete)});
+    if(barMemo.size>24)barMemo.delete(barMemo.keys().next().value);
+  }
+  function updateTail(key,bar){
+    heads.set(key,bar);
+    const memoKey=key+':0';
+    const memo=barMemo.get(memoKey);
+    if(!memo?.rows.length)return;
+    const rows=memo.rows,last=rows.at(-1);
+    if(last.time===bar.time)rows[rows.length-1]=bar;
+    else if(last.time<bar.time){
+      // A quote after sleep cannot certify all intervening minutes.
+      const tf=key.split(':')[1];
+      if(Number(tf)>0&&bar.time-last.time>tfStepMs(tf)){barMemo.delete(memoKey);return}
+      rows.push(bar);
+      if(rows.length>3600)rows.shift();
+    }
+    memo.at=Date.now();
+  }
+  // Refresh the broker open and extrema after the first tick, including after sleep.
+  const refreshing=new Set();
+  function refreshClosed(symbol,tf,closed){
+    if(!closed)return;
+    for(const {chart} of workspace?.cells?.()||[]){
+      const o=chart?.orchestrator;
+      if(chart?.market?.symbol!==cfg.prefix+symbol||tfName(chart.market.timeframe)!==tf||
+          chart.replay?.state?.active||!o?.live||o.healing||o.switchingMarket||!o.canHeal?.())continue;
+      const shown=o.rawBars?.at(-2);
+      const tick=Math.pow(10,-(catalog.get(symbol)?.digits??5));
+      if(shown?.time!==closed.time||['open','high','low','close'].every(k=>Math.abs(shown[k]-closed[k])<=tick*0.5))continue;
+      // The old candle is now behind the live head. The ordinary updateBar
+      // path ignores older timestamps, so correct the pair in one redraw.
+      if(tf==='1'&&o.setBarSeries&&o.rawBars.at(-1)?.time===closed.time+60000){
+        const corrected=o.rawBars.slice();
+        corrected[corrected.length-2]={...closed};
+        o.setBarSeries(corrected,{preserveView:true});
+        o.notifySessionsBars?.('history');
+      }else if(!parseTf(tf,symbol)?.native&&o.setBarSeries&&o.rawBars?.at(-1)?.time>closed.time){
+        const corrected=o.rawBars.slice();
+        corrected[corrected.length-2]={...closed};
+        o.setBarSeries(corrected,{preserveView:true});
+        o.notifySessionsBars?.('history');
+      }else Promise.resolve(o.healGap(closed.time-1)).catch(()=>{});
+    }
+  }
+  function reconcile(key,symbol,tf,time,attempt=0){
+    const set=subs.get(key);
+    if(!set||refreshing.has(key))return;
+    refreshing.add(key);
+    setTimeout(async()=>{
+      let retry=false;
+      try{
+        if(subs.get(key)!==set||heads.get(key)?.time!==time)return;
+        const res=await call('bars',{symbol,tf,to:'0',limit:'3'});
+        const bars=cleanBars(res?.bars,tf,symbol),cur=heads.get(key),latest=bars.at(-1);
+        if(subs.get(key)!==set||cur?.time!==time)return;
+        if(latest?.time!==time){retry=true;return}
+        if(Number(latest.volume||0)===0&&cur.close>0&&Math.abs(latest.close-cur.close)/cur.close>0.30){retry=true;return}
+        // Keep bids received during the round trip. On continuous FXCM zero-volume intraday trading,
+        // keep open continuous with prevClose unless FXCM confirms a real gap (>= 0.5%).
+        const isZeroVol=Number(latest.volume||0)===0;
+        const smallNoise=isZeroVol&&cur.open>0&&Math.abs(latest.open-cur.open)/cur.open<0.005;
+        const openGapOk=!smallNoise&&!(isZeroVol&&cur.open>0&&Math.abs(latest.open-cur.open)/cur.open>0.30);
+        const safeOpen=openGapOk?latest.open:cur.open;
+        const corrected={...latest,open:safeOpen,close:cur.close,
+          high:Math.max(safeOpen,openGapOk?latest.high:cur.high,cur.high===cur.open?cur.close:cur.high),
+          low:Math.min(safeOpen,openGapOk?latest.low:cur.low,cur.low===cur.open?cur.close:cur.low)};
+        const memo=barMemo.get(key+':0');
+        if(memo)rememberMemo(key+':0',cleanBars(memo.rows.concat(bars),tf,symbol),memo.complete);
+        updateTail(key,corrected);
+        if(['open','high','low','close','volume'].some(k=>cur[k]!==corrected[k])){
+          for(const fn of set)try{fn({...corrected})}catch{}
+        }
+        refreshClosed(symbol,tf,bars.at(-2));
+      }catch{retry=true}finally{
+        refreshing.delete(key);
+        if(retry&&attempt<2&&subs.get(key)===set)reconcile(key,symbol,tf,time,attempt+1);
+      }
+    },[50,450,1100][attempt]);
+  }
+  function reconcileCustom(key,symbol,spec,time,attempt=0){
+    const set=subs.get(key);
+    if(!set||refreshing.has(key))return;
+    refreshing.add(key);
+    setTimeout(async()=>{
+      let retry=false;
+      try{
+        if(subs.get(key)!==set||heads.get(key)?.time!==time)return;
+        const need=Math.min(1500,Math.max(60,spec.ratio*2+6));
+        const res=await call('bars',{symbol,tf:spec.baseTf,to:'0',limit:String(need)});
+        let raw=cleanBars(res?.bars||[],spec.baseTf,symbol);
+        if(spec.baseTf==='M'&&raw.length)raw=await repairMonthlyGaps(symbol,raw);
+        const bars=aggregateCustomBars(raw,spec,symbol,raw.length>=need&&spec.ratio>1);
+        const cur=heads.get(key),latest=bars.at(-1);
+        if(subs.get(key)!==set||cur?.time!==time)return;
+        if(latest?.time!==time){retry=true;return}
+        if(Number(latest.volume||0)===0&&cur.close>0&&Math.abs(latest.close-cur.close)/cur.close>0.30){retry=true;return}
+        const isZeroVol=Number(latest.volume||0)===0;
+        const smallNoise=isZeroVol&&cur.open>0&&Math.abs(latest.open-cur.open)/cur.open<0.005;
+        const openGapOk=!smallNoise&&!(isZeroVol&&cur.open>0&&Math.abs(latest.open-cur.open)/cur.open>0.30);
+        const safeOpen=openGapOk?latest.open:cur.open;
+        const corrected={...latest,open:safeOpen,close:cur.close,
+          high:Math.max(safeOpen,openGapOk?latest.high:cur.high,cur.high===cur.open?cur.close:cur.high),
+          low:Math.min(safeOpen,openGapOk?latest.low:cur.low,cur.low===cur.open?cur.close:cur.low)};
+        const memo=barMemo.get(key+':0');
+        if(memo)rememberMemo(key+':0',cleanBars(memo.rows.concat(bars),spec.canonical,symbol),memo.complete);
+        updateTail(key,corrected);
+        if(['open','high','low','close','volume'].some(k=>cur[k]!==corrected[k])){
+          for(const fn of set)try{fn({...corrected})}catch{}
+        }
+        refreshClosed(symbol,spec.canonical,bars.at(-2));
+      }catch{retry=true}finally{
+        refreshing.delete(key);
+        if(retry&&attempt<2&&subs.get(key)===set)reconcileCustom(key,symbol,spec,time,attempt+1);
+      }
+    },[150,700,1500][attempt]);
+  }
+  const rolling=new Map(),retryAfter=new Map();
+  function currentPeriod(b,tf,now=Date.now(),symbol=''){
+    if(!b)return false;
+    const spec=parseTf(tf,symbol);
+    if(!spec)return false;
+    if(spec.native){
+      if(['D','W','M'].includes(spec.canonical))return brokerBarKey(b.time,spec.canonical)===brokerBarKey(now,spec.canonical);
+      return b.time<=now&&now-b.time<spec.bucketMs;
+    }
+    return customBucketTime(b.time,spec,symbol)===customBucketTime(now,spec,symbol);
+  }
+  // On startup, after gaps, and outside continuous M1 trading wait for the broker pair.
+  const isAnyCellReplaying = () => (workspace?.cells?.() || []).some(c => Boolean(c?.chart?.replay?.state?.active));
+  function confirmRollover(key,symbol,tf,q,set){
+    const job=rolling.get(key);
+    if(job){job.tick=q;return}
+    if(Date.now()<(retryAfter.get(key)||0))return;
+    const ctx={tick:q};
+    rolling.set(key,ctx);
+    const prev0=heads.get(key);
+    const stepMs=tfStepMs(tf);
+    const missed=prev0&&stepMs>0?Math.max(1,Math.floor((q.time-prev0.time)/stepMs)):1;
+    // Fetch enough bars to backfill any candles skipped during a tick stall (never leave holes).
+    const reqLimit=missed>1?String(Math.min(120,Math.max(6,missed+4))):'3';
+    void call('bars',{symbol,tf,to:'0',limit:reqLimit}).then(res=>{
+      if(rolling.get(key)!==ctx||subs.get(key)!==set)return;
+      const rows=cleanBars(res?.bars,tf,symbol),last=rows.at(-1),prev=heads.get(key),tick=ctx.tick;
+      if(!last||!prev||last.time<=prev.time||!currentPeriod(last,tf,tick.time,symbol))return;
+      if(isOutlierFlatBar(last,prev.close))return;
+      const closed=rows.find(b=>b.time===prev.time);
+      if(closed&&['open','high','low','close'].some(k=>closed[k]!==prev[k])){
+        updateTail(key,closed);
+        for(const fn of set)try{fn({...closed})}catch{}
+      }
+      if(subs.get(key)!==set)return;
+      const intermediate=rows.filter(b=>b.time>prev.time&&b.time<last.time);
+      for(const mid of intermediate){
+        updateTail(key,mid);
+        for(const fn of set)try{fn({...mid})}catch{}
+      }
+      if(subs.get(key)!==set)return;
+      const bar=tick.seq>q.seq?{...last,close:tick.bid,low:Math.min(last.low,tick.bid),high:Math.max(last.high,tick.bid)}:last;
+      updateTail(key,bar);
+      delivered.set(key,tick.seq);
+      keyEmitAt.set(key,Date.now());lastEmitAt=Date.now();
+      for(const fn of set)try{fn({...bar})}catch{}
+    }).catch(()=>{}).finally(()=>{
+      if(rolling.get(key)===ctx){rolling.delete(key);retryAfter.set(key,Date.now()+150)}
+    });
+  }
+  function push(q,backlog=false){
+    if(!Number.isFinite(q.bid)||q.bid<=0||q.time>Date.now()+10000||Date.now()-q.time>60000)return;
     for(const [key,set] of subs){
       const [symbol,tf]=key.split(':');
       if(symbol!==q.ticker||delivered.get(key)>=q.seq)continue;
+      if(cfg.primary&&backlog&&q.time<subscribedAt.get(key))continue;
       const prev=heads.get(key);
-      // Preserve the broker's opening-time offset (e.g. H4 bars anchored at 22:00 UTC).
-      const period=({D:1440,W:10080}[tf]||Number(tf))*60000;
-      const time=prev&&period?prev.time+Math.floor((q.time-prev.time)/period)*period:bucket(q.time,tf);
-      if(!Number.isFinite(time)||prev?.time>time)continue;
-      const bar=prev?.time===time?{...prev,close:q.bid,high:Math.max(prev.high,q.bid),low:Math.min(prev.low,q.bid)}:
-        {time,open:q.bid,high:q.bid,low:q.bid,close:q.bid,volume:0};
-      heads.set(key,bar);delivered.set(key,q.seq);
+      // Never emit a lone fabricated tick bar before history establishes the real forming candle.
+      if(!liveReady.has(key)||!prev)continue;
+      // Reject corrupted single-tick glitch spikes during open market hours on zero-volume FXCM series.
+      if(Number(prev.volume||0)===0&&prev.close>0&&Math.abs(q.bid-prev.close)/prev.close>0.30&&Math.abs(Date.now()-prev.time)<300000)continue;
+      // Skip stale weekend ticks that would open a flat phantom candle while market is closed.
+      if(prev&&prev.close===q.bid&&Date.now()-q.time>15000&&['closed','holiday'].includes(marketState(symbol,q.time)))continue;
+      const sameBar=currentPeriod(prev,tf,q.time,symbol);
+      const spec=parseTf(tf,symbol);
+      if(!spec)continue;
+      if(!sameBar){
+        const now=Date.now();
+        if(q.time<=prev.time||q.time>now+1000||now-q.time>=15000)continue;
+        if(!spec.native){
+          const openMarket=!['closed','holiday'].includes(marketState(symbol,q.time));
+          if(!openMarket)continue;
+          const nextBucket=customBucketTime(q.time,spec,symbol);
+          if(nextBucket<=prev.time)continue;
+          const open=(nextBucket-prev.time===spec.bucketMs)?prev.close:q.bid;
+          const nextBar={time:nextBucket,open,high:Math.max(open,q.bid),low:Math.min(open,q.bid),close:q.bid,volume:0};
+          updateTail(key,nextBar);delivered.set(key,q.seq);lastEmitAt=now;keyEmitAt.set(key,now);
+          reconcileCustom(key,symbol,spec,nextBucket);
+          for(const fn of set)try{fn({...nextBar})}catch{}
+          continue;
+        }
+        // Only advance one contiguous intraday candle on an actual fresh bid.
+        // Works for NY-17:00-aligned 2h/4h bars too (never assumes UTC midnight % step === 0).
+        // History confirms both prices asynchronously, never blocking the tick path.
+        const step=spec.bucketMs;
+        const isIntraday=['1','2','3','5','15','30','60','120','240'].includes(tf);
+        const alignedPrev=tf==='120'||tf==='240'?(prev.time%3600000===0):(prev.time%step===0);
+        const continuous=isIntraday&&alignedPrev&&q.time<prev.time+step*2&&
+          now>=prev.time+step&&now-q.time<12000&&now-(keyEmitAt.get(key)||0)<Math.max(20000,step+15000)&&
+          (keyEmitAt.get(key)||0)>0&&
+          !rolling.has(key)&&!['closed','holiday'].includes(marketState(symbol,q.time));
+        if(!continuous){confirmRollover(key,symbol,tf,q,set);continue}
+      }
+      const nextTime=sameBar?prev.time:prev.time+spec.bucketMs;
+      const open=sameBar?prev.open:prev.close;
+      const bar=sameBar
+        ?{...prev,close:q.bid,high:Math.max(prev.high,q.bid),low:Math.min(prev.low,q.bid)}
+        :{time:nextTime,open,high:Math.max(open,q.bid),low:Math.min(open,q.bid),close:q.bid,volume:0};
+      updateTail(key,bar);delivered.set(key,q.seq);lastEmitAt=Date.now();keyEmitAt.set(key,lastEmitAt);
+      if(!sameBar)reconcile(key,symbol,tf,nextTime);
       for(const fn of set)try{fn({...bar})}catch{}
     }
   }
+  function pumpWarmQueue(){
+    if(document.hidden||isAnyCellReplaying()||failStreak>0||!warmQueue.length)return;
+    for(const k of subs.keys()){if(!liveReady.has(k)||!heads.has(k)){warmTimer=setTimeout(pumpWarmQueue,1200);return;}}
+    const item=warmQueue.shift();
+    if(!item||item.key!==warmKey||barMemo.has(item.symbol+':'+item.tf+':0')){
+      if(warmQueue.length)warmTimer=setTimeout(pumpWarmQueue,50);
+      return;
+    }
+    void call(cfg.primary?'warm':'bars',{symbol:item.symbol,tf:item.tf,to:'0',limit:'300'}).then(async res=>{
+      let rows=cleanBars(res?.bars||[],item.tf,item.symbol);
+      if(item.tf==='M'&&rows.length)rows=await repairMonthlyGaps(item.symbol,rows);
+      if(rows.length&&(!cfg.primary||(!heads.has(item.symbol+':'+item.tf)&&!barMemo.has(item.symbol+':'+item.tf+':0')))){
+        rememberMemo(item.symbol+':'+item.tf+':0',rows);
+        if(item.tf==='D')recordDailyRef(item.symbol,rows);
+      }
+    }).catch(()=>{}).finally(()=>{
+      if(warmQueue.length&&item.key===warmKey)warmTimer=setTimeout(pumpWarmQueue,cfg.primary?120:1000);
+    });
+  }
+  function scheduleAdjacentPrefetch(symbol,activeTf){
+    if(document.hidden||isAnyCellReplaying())return;
+    const pk=symbol+':'+activeTf;
+    if(prefetchedKey===pk)return;
+    prefetchedKey=pk;
+    const priority=cfg.primary?['1','5','15','60','120','240','30','D','M','W','2','3']:['1','5','15','30','60','240','D','W','M'];
+    const order=priority.filter(x=>x!==activeTf&&!barMemo.has(symbol+':'+x+':0'));
+    warmKey=pk;warmQueue=order.map(tf=>({symbol,tf,key:pk}));
+    clearTimeout(warmTimer);
+    if(warmQueue.length)warmTimer=setTimeout(pumpWarmQueue,cfg.primary?150:1200);
+  }
+  async function ensureCatalogReady(){
+    await list();
+    if(catalog.size)return true;
+    // Fail fast for terminal offline states instead of stalling 25s silently.
+    const maxAttempts=['unpaired','session-failed','launch-failed'].includes(phase)?0:
+      ['loading','connecting'].includes(phase)?24:2;
+    for(let i=0;i<maxAttempts&&!catalog.size;i++){
+      await new Promise(resolve=>setTimeout(resolve,phase==='connecting'?700:500));
+      await list();
+      if(['unpaired','session-failed','launch-failed'].includes(phase))break;
+    }
+    return catalog.size>0;
+  }
+  async function fetchBarSlice(symbol,tf,opts={},reqLimit=300){
+    const toNum=opts.to!=null?Math.max(0,Math.trunc(Number(opts.to)||0)):0;
+    const fromNum=opts.from!=null?Math.max(0,Math.trunc(Number(opts.from)||0)):0;
+    const anchor=opts.anchor==='from'?'from':'to';
+    const isOpenEnd=toNum===0&&anchor==='to';
+    const liveTail=isOpenEnd&&fromNum===0;
+    const memoKey=symbol+':'+tf+':'+toNum;
+    if(cfg.primary&&isOpenEnd&&fromNum>0&&anchor==='to'){
+      const memo=barMemo.get(memoKey),tail=memo?.rows.at(-1);
+      if(memo&&Date.now()-memo.at<15000&&currentPeriod(tail,tf,Date.now(),symbol)&&memo.rows[0].time<=fromNum&&tail.time>=fromNum){
+        const k=symbol+':'+tf;
+        if(!heads.has(k)||heads.get(k).time<=tail.time)updateTail(k,tail);
+        liveReady.add(k);
+        return memo.rows.filter(b=>b.time>=fromNum).slice(-reqLimit);
+      }
+    }
+    if(liveTail&&(reqLimit<=300||cfg.primary)){
+      const hit=barMemo.get(memoKey);
+      const ttl=tf==='D'||tf==='W'||tf==='M'?600000:120000;
+      if(hit&&(!cfg.primary||currentPeriod(hit.rows.at(-1),tf,Date.now(),symbol))&&(hit.rows.length>=reqLimit||hit.complete)&&Date.now()-hit.at<ttl){
+        const slice=hit.rows.slice(-reqLimit);
+        const key=symbol+':'+tf;
+        if((!heads.has(key)||cfg.primary&&heads.get(key).time<slice.at(-1)?.time)&&slice.length)updateTail(key,slice.at(-1));
+        if(slice.length)liveReady.add(key);
+        return slice;
+      }
+    }
+    if(toNum>0&&fromNum===0&&anchor==='to'){
+      const eKey=memoKey+':'+reqLimit;
+      const eAt=noDataMemo.get(eKey);
+      if(eAt&&Date.now()-eAt<300000)return [];
+    }
+    const key=symbol+':'+tf;
+    const beforeSeq=delivered.get(key)||0;
+    const sentLimit=Math.min(1500,Math.max(1,reqLimit));
+    const payload={symbol,tf,to:String(toNum),limit:String(sentLimit)};
+    if(fromNum>0)payload.from=String(fromNum);
+    if(anchor==='from')payload.anchor='from';
+    const res=await call('bars',payload);
+    if(res?.phase&&res.phase!=='ready'){phase=res.phase;attach();}
+    let rows=cleanBars(res?.bars||[],tf,symbol);
+    const liveQ=quotes.get(symbol);
+    if(liveQ?.bid>0&&rows.length<=2){
+      rows=rows.filter(b=>!isOutlierFlatBar(b,liveQ.bid));
+    }
+    if(tf==='M'&&rows.length)rows=await repairMonthlyGaps(symbol,rows);
+    if(tf==='D'&&liveTail&&rows.length)recordDailyRef(symbol,rows);
+    if(res?.phase==='ready'&&res.noData&&!rows.length&&toNum>0&&!fromNum&&anchor==='to'){
+      noDataMemo.set(memoKey+':'+reqLimit,Date.now());
+      if(noDataMemo.size>48)noDataMemo.delete(noDataMemo.keys().next().value);
+    }
+    if(liveTail&&rows.length){
+      const existing=barMemo.get(memoKey);
+      const rawLen=Array.isArray(res?.bars)?res.bars.length:0;
+      const isIntraday=!['D','W','M'].includes(tf);
+      // Never mark complete if broker cap truncated the request, cleanBars filtered weekend/outlier bars,
+      // or an intraday slice returned >= 50 bars (prevents poisoning barMemo into a small stub).
+      const isComplete=sentLimit>=100&&rawLen>0&&rawLen<sentLimit&&(!isIntraday||(rawLen===rows.length&&rawLen<50));
+      if(!existing||rows.length>=existing.rows.length||rows.length>=sentLimit){
+        rememberMemo(memoKey,rows,isComplete);
+      }
+    }
+    const prev=heads.get(key),last=rows.at(-1);
+    const tickArrivedDuringFetch=(delivered.get(key)||0)>beforeSeq;
+    // Also arm liveReady on open-ended {from: lastCached.time} tail refreshes from Vela's CachingDataFeed.
+    if(cfg.primary&&isOpenEnd&&last&&prev&&last.time<prev.time&&currentPeriod(prev,tf,Date.now(),symbol)){
+      if(rows.length&&last.time<prev.time)rows.push(prev);
+      liveReady.add(key);
+      return rows.slice(-reqLimit);
+    }
+    if(isOpenEnd&&last){
+      const sameLast=prev&&(tf==='M'||tf==='W'||tf==='D'?brokerBarKey(prev.time,tf)===brokerBarKey(last.time,tf):prev.time===last.time);
+      if(tickArrivedDuringFetch&&sameLast){
+        rows[rows.length-1]={...last,high:Math.max(last.high,prev.high),low:Math.min(last.low,prev.low),close:prev.close};
+      }
+      if(!prev||prev.time<=last.time||!tickArrivedDuringFetch)updateTail(key,rows.at(-1));
+      else if(tf==='M'||tf==='W'||tf==='D'||prev.time-last.time===tfStepMs(tf))updateTail(key,prev);
+      liveReady.add(key);
+    }
+    if((liveTail||cfg.primary&&isOpenEnd)&&rows.length)scheduleAdjacentPrefetch(symbol,tf);
+    return anchor==='from'?rows.slice(0,reqLimit):rows.slice(-reqLimit);
+  }
+  async function fetchCustomBars(symbol,spec,opts={},reqLimit=300,onBatch=null,signal=null){
+    const toNum=opts.to!=null?Math.max(0,Math.trunc(Number(opts.to)||0)):0;
+    const fromNum=opts.from!=null?Math.max(0,Math.trunc(Number(opts.from)||0)):0;
+    const anchor=opts.anchor==='from'?'from':'to';
+    const isOpenEnd=toNum===0&&anchor==='to';
+    const liveTail=isOpenEnd&&fromNum===0;
+    const key=symbol+':'+spec.canonical;
+    const memoKey=key+':'+toNum;
+    const rawKey=symbol+':'+spec.baseTf;
+    const beforeSeq=delivered.get(key)||0;
+    const ttl=spec.unit==='MO'||spec.unit==='W'||spec.unit==='D'?600000:120000;
+    if(liveTail){
+      const hit=barMemo.get(memoKey);
+      if(hit?.rows?.length&&currentPeriod(hit.rows.at(-1),spec.canonical,Date.now(),symbol)&&Date.now()-hit.at<ttl){
+        const snap=hit.rows.slice(-reqLimit);
+        if(!heads.has(key)||heads.get(key).time<snap.at(-1).time)updateTail(key,snap.at(-1));
+        liveReady.add(key);
+        onBatch?.([...snap]);
+        if(snap.length>=reqLimit||hit.complete)return snap;
+      }else if(onBatch){
+        const rawCached=customRawMemo.get(rawKey)?.rows||barMemo.get(rawKey+':0')?.rows;
+        if(rawCached?.length){
+          const derived=aggregateCustomBars(rawCached,spec,symbol,true).slice(-reqLimit);
+          if(derived.length&&currentPeriod(derived.at(-1),spec.canonical,Date.now(),symbol))onBatch([...derived]);
+        }
+      }
+    }
+    const maxRounds=onBatch?(spec.ratio>20?14:12):(spec.ratio>20?6:8);
+    const chunkWant=Math.min(1500,Math.max(300,spec.ratio<=10?Math.min(1500,reqLimit*spec.ratio+spec.ratio):1500));
+    const applyLiveHead=bars=>{
+      if(!isOpenEnd||!bars.length)return bars;
+      const prev=heads.get(key),last=bars.at(-1);
+      const tickArrived=(delivered.get(key)||0)>beforeSeq;
+      if(prev&&currentPeriod(prev,spec.canonical,Date.now(),symbol)&&last.time<prev.time){
+        bars=bars.concat([prev]);
+      }else if(tickArrived&&prev&&prev.time===last.time){
+        bars[bars.length-1]={...last,high:Math.max(last.high,prev.high),low:Math.min(last.low,prev.low),close:prev.close};
+      }
+      if(!prev||prev.time<=bars.at(-1).time||!tickArrived)updateTail(key,bars.at(-1));
+      liveReady.add(key);
+      return bars;
+    };
+    if(anchor==='from'&&fromNum>0){
+      let rawAll=[],cursorFrom=fromNum,endBound=toNum>0?toNum:0;
+      for(let i=0;i<maxRounds&&!signal?.aborted;i++){
+        const p={symbol,tf:spec.baseTf,from:String(cursorFrom),to:String(endBound),limit:'1500',anchor:'from'};
+        const res=await call('bars',p);
+        if(res?.phase&&res.phase!=='ready'){phase=res.phase;attach();}
+        let chunk=cleanBars(res?.bars||[],spec.baseTf,symbol);
+        if(spec.baseTf==='M'&&chunk.length)chunk=await repairMonthlyGaps(symbol,chunk);
+        if(!chunk.length)break;
+        const prevLen=rawAll.length;
+        rawAll=cleanBars(rawAll.concat(chunk),spec.baseTf,symbol);
+        if(rawAll.length===prevLen)break;
+        const agg=aggregateCustomBars(rawAll,spec,symbol,false).filter(b=>b.time>=fromNum&&(!endBound||b.time<=endBound));
+        if(agg.length>=reqLimit||chunk.length<20)return agg.slice(0,reqLimit);
+        const nextFrom=chunk.at(-1).time+1;
+        if(nextFrom<=cursorFrom||(endBound>0&&nextFrom>=endBound))break;
+        cursorFrom=nextFrom;
+      }
+      return aggregateCustomBars(rawAll,spec,symbol,false).filter(b=>b.time>=fromNum&&(!endBound||b.time<=endBound)).slice(0,reqLimit);
+    }
+    let rawAll=[],cursor=toNum,exhausted=false,lastBars=[];
+    for(let i=0;i<maxRounds&&!signal?.aborted;i++){
+      const p={symbol,tf:spec.baseTf,to:String(cursor),limit:String(chunkWant)};
+      if(fromNum>0&&i===0)p.from=String(fromNum);
+      const res=await call('bars',p);
+      if(res?.phase&&res.phase!=='ready'){phase=res.phase;attach();}
+      let chunk=cleanBars(res?.bars||[],spec.baseTf,symbol);
+      if(spec.baseTf==='M'&&chunk.length)chunk=await repairMonthlyGaps(symbol,chunk);
+      if(!chunk.length){exhausted=true;break;}
+      const filtered=cursor>0?chunk.filter(b=>b.time<=cursor):chunk;
+      if(!filtered.length){exhausted=true;break;}
+      const prevLen=rawAll.length;
+      rawAll=cleanBars(filtered.concat(rawAll),spec.baseTf,symbol);
+      if(rawAll.length===prevLen){exhausted=true;break;}
+      if(liveTail)rememberCustomRaw(rawKey,rawAll);
+      let agg=aggregateCustomBars(rawAll,spec,symbol,!exhausted&&filtered.length>=20);
+      if(fromNum>0)agg=agg.filter(b=>b.time>=fromNum);
+      lastBars=agg.slice(-reqLimit);
+      if(lastBars.length){
+        lastBars=applyLiveHead(lastBars);
+        if(liveTail)rememberMemo(memoKey,lastBars,exhausted);
+        if(onBatch){
+          if(i>0){
+            await yieldHistoryBatch();
+            if(signal?.aborted)break;
+          }
+          onBatch([...lastBars]);
+        }
+      }
+      if(agg.length>=reqLimit||(fromNum>0&&rawAll[0].time<=fromNum)||filtered.length<20){
+        if(filtered.length<20)exhausted=true;
+        break;
+      }
+      const nextCursor=rawAll[0].time-1;
+      if(cursor>0&&nextCursor>=cursor){exhausted=true;break;}
+      cursor=nextCursor;
+    }
+    if(!lastBars.length&&rawAll.length){
+      lastBars=aggregateCustomBars(rawAll,spec,symbol,false);
+      if(fromNum>0)lastBars=lastBars.filter(b=>b.time>=fromNum);
+      lastBars=applyLiveHead(lastBars.slice(-reqLimit));
+      if(liveTail&&lastBars.length)rememberMemo(memoKey,lastBars,exhausted);
+      if(onBatch&&lastBars.length)onBatch([...lastBars]);
+    }
+    return lastBars;
+  }
   const provider={
-    info:()=>({name:'FXCM Demo',supportedTimeframes:tfs}),
+    info:()=>({name:cfg.label,supportedTimeframes:[...new Set([...tfs,...savedCustomTimeframes()])]}),
     async listSymbols(){await list();return [...catalog.keys()].map(info)},
     async getSymbolInfo(t){await list();return info(t.toUpperCase())},
     async getCalendar(t,o={}){return hours?.getMarketCalendarWindows(t,{...o,type:sessionType(t)})||[]},
     async getBars(t,raw,opts={}){
-      const tf=tfName(raw),symbol=t.toUpperCase(),key=symbol+':'+tf;
-      if(!tfs.includes(tf))return [];
-      await list();
-      for(let i=0;i<32&&['loading','connecting'].includes(phase);i++){
-        await new Promise(resolve=>setTimeout(resolve,800));await list();
-      }
+      const symbol=t.toUpperCase(),spec=parseTf(raw,symbol);
+      if(!spec)return [];
+      if(!await ensureCatalogReady())return [];
       if(!catalog.has(symbol))return [];
-      const res=await call('bars',{symbol,tf,to:String(opts.to||0)});
-      const rows=(res?.bars||[]).filter(b=>opts.from==null||b.time>=opts.from).slice(-(opts.limit||300));
-      const prev=heads.get(key),last=rows.at(-1);
-      if(last&&(!opts.to||!prev||last.time>=prev.time)){
-        if(prev?.time===last.time&&delivered.has(key))rows[rows.length-1]={...last,high:Math.max(last.high,prev.high),low:Math.min(last.low,prev.low),close:prev.close};
-        if(!prev||prev.time<=last.time)heads.set(key,rows.at(-1));
+      const reqLimit=Math.max(1,Math.min(2400,Number(opts.limit)||300));
+      if(!spec.native)return fetchCustomBars(symbol,spec,opts,reqLimit);
+      return fetchBarSlice(symbol,spec.canonical,opts,reqLimit);
+    },
+    async getBarsProgressive(t,raw,range,onBatch,opts){
+      const symbol=t.toUpperCase(),spec=parseTf(raw,symbol);
+      if(!spec)return [];
+      if(!await ensureCatalogReady())return [];
+      if(!catalog.has(symbol))return [];
+      const target=Math.max(1,Math.min(3600,Number(range?.limit)||300));
+      if(!spec.native)return fetchCustomBars(symbol,spec,range||{},target,onBatch,opts?.signal);
+      const tf=spec.canonical;
+      const isLiveTail=range?.from==null&&range?.to==null&&range?.anchor!=='from';
+      // Fetch up to 1200 bars on the first live/Replay request so historyReader's
+      // depth=2400 download is never thrown away at 300 bars (eliminates blank left half).
+      const headLimit=range?.anchor==='from'?target:Math.min(target,cfg.primary?1200:300);
+      const memoKey=symbol+':'+tf+':0';
+      let bars=null, preview=null;
+      if(isLiveTail){
+        const hit=barMemo.get(memoKey);
+        const ttl=tf==='D'||tf==='W'||tf==='M'?600000:120000;
+        if(hit?.rows?.length&&(!cfg.primary||currentPeriod(hit.rows.at(-1),tf,Date.now(),symbol))){
+          const snap=hit.rows.slice(-target);
+          preview=snap;
+          onBatch?.([...snap]);
+          const lastT=snap.at(-1)?.time||0;
+          const isStaleTail=tf!=='D'&&tf!=='W'&&tf!=='M'&&Date.now()-lastT>tfStepMs(tf)*1.5;
+          if(!isStaleTail&&Date.now()-hit.at<ttl){
+            if(snap.length>=target||hit.complete){
+              const key=symbol+':'+tf;
+              if(!heads.has(key)||cfg.primary&&heads.get(key).time<snap.at(-1).time)updateTail(key,snap.at(-1));
+              liveReady.add(key);
+              return snap;
+            }
+            if(snap.length>=headLimit)bars=snap;
+          }
+        }else if(!cfg.primary&&(tf==='2'||tf==='3')&&barMemo.get(symbol+':1:0')?.rows?.length>=Number(tf)*120){
+          const derived=deriveBarsFrom1m(barMemo.get(symbol+':1:0').rows,Number(tf)).slice(-target);
+          if(derived.length){preview=derived;onBatch?.([...derived]);}
+        }
       }
-      return rows;
+      if(!bars){
+        const request=fetchBarSlice(symbol,tf,range||{},headLimit);
+        // Show only confirmed history while the new live snapshot is in flight.
+        // A late preview must never overwrite a fresh result or change live heads.
+        let finished=false;
+        if(isLiveTail&&onBatch&&(!barMemo.has(memoKey)||cfg.primary&&!preview)){
+          void call('preview',{symbol,tf,limit:String(target)}).then(res=>{
+            if(finished||opts?.signal?.aborted)return;
+            const rows=cleanBars(res?.bars,tf,symbol).slice(-target);
+            if(rows.length&&(!cfg.primary||currentPeriod(rows.at(-1),tf,Date.now(),symbol))){preview=rows;onBatch([...rows])}
+          }).catch(()=>{});
+        }
+        try{bars=await request}finally{finished=true}
+      }
+      if(opts?.signal?.aborted)return bars;
+      // Join only on an actual shared timestamp. New broker data wins at the seam.
+      if(preview&&preview!==bars&&bars.length&&preview.length>bars.length){
+        const cut=preview.findIndex(row=>row.time===bars[0].time);
+        if(cut>0){
+          bars=preview.slice(0,cut).concat(bars).slice(-target);
+          rememberMemo(memoKey,bars);
+        }
+      }
+      if(bars.length&&preview!==bars)onBatch?.([...bars]);
+      if(!bars.length||range?.anchor==='from'||target<=bars.length||
+          (bars.length<Math.min(headLimit,300)&&!(cfg.primary&&tf==='M'&&bars.length>=240))){
+        return bars;
+      }
+      // Stream deeper pages backward without stalling first paint (TradingView request_more_data parity).
+      for(let i=0;i<8&&bars.length<target&&!opts?.signal?.aborted;i++){
+        const oldest=bars[0].time;
+        const want=Math.min(cfg.primary?1200:600,target-bars.length);
+        const chunk=await fetchBarSlice(symbol,tf,{to:oldest-1},want);
+        if(opts?.signal?.aborted)break;
+        const older=chunk.filter(b=>b.time<oldest);
+        if(!older.length)break;
+        bars=older.concat(bars);
+        if(isLiveTail)rememberMemo(memoKey,bars);
+        if(onBatch){
+          await yieldHistoryBatch();
+        }
+        if(opts?.signal?.aborted)break;
+        onBatch?.([...bars]);
+        if(chunk.length<Math.min(20,want))break;
+      }
+      return bars;
     },
     subscribe(t,raw,cb){
-      const key=t.toUpperCase()+':'+tfName(raw);
-      if(!subs.has(key)){subs.set(key,new Set());delivered.delete(key)}
-      subs.get(key).add(cb);schedule(0);
-      return ()=>{const set=subs.get(key);set?.delete(cb);if(!set?.size)subs.delete(key)};
+      const symbol=t.toUpperCase(),spec=parseTf(raw,symbol);
+      if(!spec)return ()=>{};
+      const tf=spec.canonical,key=symbol+':'+tf;
+      if(!subs.has(key)){subs.set(key,new Set());delivered.delete(key);subscribedAt.set(key,Date.now());}
+      subs.get(key).add(cb);
+      if(!cfg.primary&&(!heads.has(key)||!liveReady.has(key))){
+        for(const {chart} of workspace?.cells?.()||[]){
+          const rawBars=chart?.orchestrator?.rawBars;
+          if(chart?.market?.symbol===cfg.prefix+symbol&&tfName(chart.market.timeframe)===tf&&!chart.replay?.state?.active&&Array.isArray(rawBars)&&rawBars.length>=2){
+            const tail=rawBars.at(-1);
+            if(tail&&Number.isFinite(tail.time)&&Number.isFinite(tail.close)){
+              heads.set(key,{...tail});
+              liveReady.add(key);
+              break;
+            }
+          }
+        }
+      }
+      schedule(0);
+      return ()=>{
+        const set=subs.get(key);set?.delete(cb);
+        if(!set?.size){rolling.delete(key);retryAfter.delete(key);subs.delete(key);liveReady.delete(key);heads.delete(key);delivered.delete(key);keyEmitAt.delete(key);subscribedAt.delete(key);}
+      };
     }
   };
+  function maybePollStalledBars(){
+    if(barFallbackBusy||phase!=='ready'||!subs.size||isAnyCellReplaying())return;
+    const now=Date.now();
+    for(const [key,set] of subs){
+      if(!set.size)continue;
+      const [symbol,tf]=key.split(':');
+      if(!catalog.has(symbol))continue;
+      if(cfg.primary&&rolling.has(key))continue;
+      const needsSeed=!liveReady.has(key)||!heads.has(key);
+      if(!needsSeed){
+        const q=quotes.get(symbol);
+        const emitStalled=now-(keyEmitAt.get(key)||0)>12000;
+        if(q&&now-q.time<=12000&&!emitStalled)continue;
+        if(['closed','holiday'].includes(marketState(symbol,now)))continue;
+        if(now-(lastBarFallback.get(key)||0)<12000)continue;
+      }else if(now-(subscribedAt.get(key)||0)<1500||now-(lastBarFallback.get(key)||0)<1500){
+        continue;
+      }
+      lastBarFallback.set(key,now);
+      barFallbackBusy=true;
+      const startedSet=set,startedSeq=delivered.get(key);
+      const spec=parseTf(tf,symbol);
+      if(!spec){barFallbackBusy=false;continue;}
+      const reqTf=spec.native?tf:spec.baseTf;
+      const reqLim=spec.native?'3':String(Math.min(1500,Math.max(60,spec.ratio+10)));
+      void call('bars',{symbol,tf:reqTf,to:'0',limit:reqLim}).then(res=>{
+        if(cfg.primary&&(subs.get(key)!==startedSet||startedSeq!==delivered.get(key)||rolling.has(key)))return;
+        const rawRows=cleanBars(res?.bars||[],reqTf,symbol);
+        const rows=spec.native?rawRows:aggregateCustomBars(rawRows,spec,symbol,false);
+        if(!rows.length)return;
+        const active=subs.get(key);
+        if(!active?.size)return;
+        if(!liveReady.has(key)||!heads.has(key)){
+          updateTail(key,rows.at(-1));
+          liveReady.add(key);
+          for(const fn of active)try{fn({...rows.at(-1)})}catch{}
+          keyEmitAt.set(key,Date.now());lastEmitAt=Date.now();
+          return;
+        }
+        const prev=heads.get(key);
+        const start=prev?rows.findIndex(b=>b.time>=prev.time):rows.length-1;
+        const updates=start>=0?rows.slice(start):[rows.at(-1)];
+        for(const bar of updates){
+          const cur=heads.get(key);
+          if(cur&&bar.time<cur.time)continue;
+          if(cur&&bar.time===cur.time&&bar.open===cur.open&&bar.high===cur.high&&bar.low===cur.low&&bar.close===cur.close)continue;
+          updateTail(key,bar);
+          keyEmitAt.set(key,Date.now());lastEmitAt=Date.now();
+          for(const fn of active)try{fn({...bar})}catch{}
+        }
+      }).catch(()=>{}).finally(()=>{barFallbackBusy=false});
+      break;
+    }
+  }
   function schedule(ms){clearTimeout(timer);timer=setTimeout(poll,ms)}
   async function poll(){
     if(busy)return;
     busy=true;
     try{
-      if(document.hidden)return;
+      // Keep subscribed tabs polling in background so switching back never freezes or glitches.
+      if(document.hidden&&!subs.size)return;
       if(!catalog.size)await list();
       const wanted=new Set([...subs.keys()].map(k=>k.split(':')[0]));
-      if(controller?.visible){
+      if(!document.hidden&&controller?.visible){
         for(const section of controller.state?.sections||[]){
           for(const item of section.items||[]){
             const key=String(item.symbol).toUpperCase();
-            if(key.startsWith('FXCM:')&&catalog.has(key.slice(5))&&wanted.size<12)wanted.add(key.slice(5));
+            if(key.startsWith(cfg.prefix)&&catalog.has(key.slice(cfg.prefix.length))&&wanted.size<12)wanted.add(key.slice(cfg.prefix.length));
           }
         }
       }
       const symbol=[...wanted].join(',');
       if(!symbol){attach();return}
       const res=await call('ticks',{symbol,since:String(seq)});
-      phase=res?.phase||'offline';
+      lastPollAt=Date.now();
+      const nextPhase=res?.phase||'offline';
+      if(nextPhase==='ready'){
+        failStreak=0;
+        phase='ready';
+      }else if(phase==='ready'&&nextPhase==='offline'&&++failStreak<2){
+        // Keep live state on a single transient timeout/blip and retry promptly.
+      }else{
+        phase=nextPhase;
+      }
       if(res&&res.seq<seq){delivered.clear();seq=0;}
       if(res?.phase==='ready'){
-        for(const q of res.ticks||[])push(q);
+        // Snapshots already include the tick backlog before first subscription.
+        for(const q of res.ticks||[]){
+          if(cfg.primary&&(!seq||q.time<Date.now()-15000))continue;
+          push(q,true);
+        }
         for(const q of res.quotes||[]){
           const old=quotes.get(q.ticker);
           quotes.set(q.ticker,q);push(q);
-          if(controller?.visible&&q.bid!==old?.bid){
-            controller._mergeQuotePrice?.('FXCM:'+q.ticker,q.bid);
-            controller.scheduleStreamEmit?.();
+          if(!document.hidden&&controller?.visible){
+            ensureDailyRef(q.ticker);
+            const ref=dailyRefs.get(q.ticker)?.prevClose;
+            const pct=ref>0&&Number.isFinite(q.bid)?((q.bid-ref)/ref)*100:null;
+            const prevRef=old?.__ncPct;
+            const pctChanged=pct!==null&&(prevRef===undefined||Math.abs(pct-prevRef)>0.0001);
+            if(pct!==null)q.__ncPct=pct;
+            if(q.bid!==old?.bid||pctChanged){
+              controller._mergeQuotePrice?.(cfg.prefix+q.ticker,q.bid,pct,ref||null);
+              controller.scheduleStreamEmit?.();
+            }
           }
         }
         seq=res.seq;
+        maybePollStalledBars();
       }
-      attach();
-    }catch{phase='offline';attach()}finally{
+      // Keep the quote & drawing path hot. Throttle DOM status scans during steady ready state.
+      if(!document.hidden&&(Date.now()-lastAttach>=2000||nextPhase!=='ready'))attach();
+    }catch{
+      if(phase==='ready'&&++failStreak<2){}else phase='offline';
+      if(!document.hidden)attach();
+    }finally{
       busy=false;
       const fresh=[...quotes.values()].some(q=>Date.now()-q.time<15000);
-      schedule(document.hidden?5000:!subs.size?2200:phase!=='ready'?3500:fresh?100:2500);
+      const m1Edge=Date.now()%60000;
+      const rapid=(m1Edge<4000||m1Edge>59000)&&[...subs.keys()].some(k=>k.endsWith(':1'));
+      schedule(document.hidden?(subs.size?900:5000):!subs.size?2200:failStreak===1?700:phase!=='ready'?3500:fresh?(rapid?10:120):2500);
     }
   }
   for(const ev of ['noobchart:workspace-mounted','noobchart:tabs-changed','DOMContentLoaded','noobchart:watchlist-mount'])
     window.addEventListener(ev,()=>{attach();schedule(60)});
   document.addEventListener('visibilitychange',()=>schedule(0));
-  schedule(100);
+  window.__w2fxDebug=window.__w2fxDebug||{};
+  window.__w2fxDebug[cfg.id]=()=>({phase,seq,failStreak,subs:[...subs.keys()],liveReady:[...liveReady],heads:[...heads.entries()].map(([k,b])=>[k,b.time,b.close]),lastPollAt,lastEmitAt});
+  schedule(cfg.primary?100:600);
+  }
+  mountBackend({id:'fxcm',backend:'fxcm',prefix:'FXCM:',label:'FXCM',tag:'FXCM',primary:true});
 })();

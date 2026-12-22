@@ -24,15 +24,18 @@ iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
 
 # 2. Bundle local Mac Accelerator engine script and chart providers
 cp -R "$ROOT/desktop/login-assets" "$APP_DIR/Contents/Resources/"
+mkdir -p "$APP_DIR/Contents/Resources/fxcm"
+cp "$ROOT"/desktop/fxcm/{history-reader,history-store,history-cache,ranges}.mjs "$APP_DIR/Contents/Resources/fxcm/"
 cp "$ROOT/desktop/fxcm-feed.mjs" "$APP_DIR/Contents/Resources/"
 cp "$ROOT/desktop/mac-engine.mjs" "$APP_DIR/Contents/Resources/mac-engine.mjs"
 cp "$ROOT"/desktop/macos/*.js "$APP_DIR/Contents/Resources/"
+node "$ROOT/desktop/build-web-shell.mjs" "$APP_DIR/Contents/Resources/web-shell"
 
 # Keep the same exchange calendars as the cTrader provider.
 {
   echo '(() => {'
   sed 's/^export function /function /' "$ROOT/chart/market-sessions.js"
-  echo 'window.__ncW2Calendar={resolveSymbolSession,getMarketCalendarWindows,computeCurrentMarketStatus};})();'
+  echo 'window.__ncW2Calendar={resolveSymbolSession,getMarketCalendarWindows,computeCurrentMarketStatus,computeSessionBarBucket,isContiguousSessionBar};})();'
 } > "$APP_DIR/Contents/Resources/market-sessions.js"
 
 # 3. Compile native Intel x86_64 macOS Swift binary
@@ -70,6 +73,17 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>com.noobchart.desktop.worker2.auth</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>noobchart</string>
+      </array>
+    </dict>
+  </array>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>

@@ -1219,7 +1219,8 @@ const scopedWorkspaceStorage = {
 };
 
   const tabPersistKey = getActivePersistKey();
-  const initialDrawingsSync = localStorage.getItem('noobchart_drawings_sync_off_v1') !== '1';
+  const syncAll = Boolean(window.__ncSyncGuardInstalled && isGlobalSyncEnabled());
+  const initialDrawingsSync = syncAll || localStorage.getItem('noobchart_drawings_sync_off_v1') !== '1';
   const activeTabInfo = getActiveTab();
   const initialPrimarySym = overrides.symbol || (tabPersistKey !== 'noobchart_workspace_v2' && activeTabInfo?.symbol ? activeTabInfo.symbol : primarySymbol);
   const initialPrimaryTf = overrides.timeframe || (tabPersistKey !== 'noobchart_workspace_v2' && activeTabInfo?.timeframe ? activeTabInfo.timeframe : preset.timeframe);
@@ -1257,11 +1258,16 @@ const scopedWorkspaceStorage = {
     providers: enhanceWorkspaceProviders(buildWorkspaceProviders()),
   });
   window.__ncActiveWorkspace = workspace;
+  if (syncAll) {
+    if (localStorage.getItem('noobchart_drawings_sync_off_v1') === '1') localStorage.setItem('noobchart_drawings_sync_off_v1','0');
+    if (workspace.sync.get('drawings') !== true) workspace.sync.set('drawings',true);
+  }
   if (window.__ncDrawingsSyncPersistListener) {
     window.removeEventListener('noobchart:drawings-sync-changed', window.__ncDrawingsSyncPersistListener);
   }
   window.__ncDrawingsSyncPersistListener = (ev) => {
     if (typeof ev?.detail?.active === 'boolean') {
+      if (window.__ncSyncGuardInstalled && !ev.detail.active && isGlobalSyncEnabled()) setGlobalSyncEnabled(false);
       try { localStorage.setItem('noobchart_drawings_sync_off_v1', ev.detail.active ? '0' : '1'); } catch {}
     }
   };
@@ -1413,6 +1419,8 @@ const scopedWorkspaceStorage = {
     if (sym) updateActiveTabMeta({ symbol: sym, timeframe: tf });
   });
   workspace.on('layout:changed', () => {
+    if (window.__ncSyncGuardInstalled && isGlobalSyncEnabled() && workspace.sync.get('drawings')!==true)
+      workspace.sync.set('drawings',true);
     const fallbackSym = getFallbackSymbol(preset.cells, primarySymbol);
     const activeTf = safeActiveCell()?.chart?.market?.timeframe || preset.timeframe;
     for (const cell of workspace.cells()) {
@@ -1658,6 +1666,15 @@ host?.addEventListener('click', (e) => {
   }
 }, true);
 
+// Update the active layout after its drawing handlers have adopted the shared document.
+window.addEventListener('noobchart:global-sync-changed', ({detail}) => {
+  if (!window.__ncSyncGuardInstalled || !detail?.active) return;
+  queueMicrotask(() => {
+    if (!workspace || workspace.destroyed || !isGlobalSyncEnabled()) return;
+    if (workspace.sync.get('drawings')!==true) workspace.sync.set('drawings',true);
+    workspace.persistNow?.();
+  });
+});
 const flushAllBeforeLeave = () => {
   try {
     if (window.__ncFlushDrawingStores) {
@@ -1671,6 +1688,7 @@ const flushAllBeforeLeave = () => {
   try { workspace?.persistNow?.(); } catch {}
   try { void flushWorkspaceCloudNow({ keepalive: true }); } catch {}
 };
+if (window.__ncSyncGuardInstalled) window.__ncFlushBeforeReload = flushAllBeforeLeave;
 window.addEventListener('focus', () => {
   if (!isVisibleOpenDialog() && !isActiveEditableElement(document.activeElement)) {
     window.setTimeout(() => {

@@ -135,6 +135,15 @@ function shownOnTimeframe(showOn, barMs, visibility = void 0) {
   return band === null || showOn.includes(band);
 }`;
       src = src
+        .replace('this.id = init.id ?? `dw-${_Drawing.seq += 1}`;',
+          'this.id = init.id ?? (globalThis.__ncSyncGuardInstalled && globalThis.crypto?.randomUUID ? `dw-${crypto.randomUUID()}` : `dw-${_Drawing.seq += 1}`);')
+        .replace('if (init.props) this.readProps(init.props);', `if (init.props) this.readProps(init.props);
+    if (globalThis.__ncSyncGuardInstalled) {
+      this.props = {};
+      for (const key of ["ncSymbol","ncCellId","ncCreatedAt","ncUpdatedAt"])
+        if (init.props?.[key] != null) this.props[key] = init.props[key];
+    }`)
+        .replace('props: this.writeProps(),', 'props: globalThis.__ncSyncGuardInstalled ? { ...this.writeProps(), ...this.props } : this.writeProps(),')
         .replace(
           `function shownOnTimeframe(showOn, barMs) {\n  if (!showOn) return true;\n  const band = timeframeBandOf(barMs);\n  return band === null || showOn.includes(band);\n}`,
           tvVisCode
@@ -1212,7 +1221,7 @@ var GRID_BUILTIN_IDS = {
         )
         .replace(
           `function drawingLinkContent(d) {\n  return canonicalJson({ type: d.type, paneId: d.paneId, anchors: d.anchors, style: d.style, text: d.text, props: d.props });\n}`,
-          `function cleanLinkProps(props) {\n  if (!props || typeof props !== "object") return props;\n  const out = { ...props };\n  delete out.ncCellId;\n  delete out.ncSymbol;\n  return Object.keys(out).length ? out : void 0;\n}\nfunction drawingLinkContent(d) {\n  return canonicalJson({ type: d.type, paneId: d.paneId, anchors: d.anchors, style: d.style, text: d.text, locked: !!d.locked, visible: d.visible !== false, showOn: d.showOn, props: cleanLinkProps(d.props) });\n}`
+          `function cleanLinkProps(props) {\n  if (!props || typeof props !== "object") return props;\n  const out = { ...props };\n  delete out.ncCreatedAt; delete out.ncUpdatedAt; delete out.ncCellId;\n  delete out.ncSymbol;\n  return Object.keys(out).length ? out : void 0;\n}\nfunction drawingLinkContent(d) {\n  return canonicalJson({ type: d.type, paneId: d.paneId, anchors: d.anchors, style: d.style, text: d.text, locked: !!d.locked, visible: d.visible !== false, showOn: d.showOn, props: cleanLinkProps(d.props) });\n}`
         )
         .replace(
           `          const peerId = group.get(id);\n          if (peerId != null && held.has(peerId)) {\n            const mine = this.drawingEditOf(group, id);\n            const later = mine > this.drawingEditOf(group, sourceId) ? own.find((d) => d.id === peerId) : void 0;\n            if (later) {\n              const followers = peers.filter((p) => group.has(p));\n              for (const p of followers) {\n                this.cellsById.get(p)?.chart.drawings.update(group.get(p), { anchors: later.anchors, style: later.style, text: later.text, props: later.props });\n              }\n              this.markDrawingEdit(group, followers, mine);\n            } else {\n              drawings.update(peerId, { anchors: doc.anchors, style: doc.style, text: doc.text, props: doc.props });\n              this.markDrawingEdit(group, [id], this.drawingEditOf(group, sourceId));\n            }\n            continue;\n          }`,
@@ -1403,6 +1412,8 @@ var GRID_BUILTIN_IDS = {
     });
     buildApi.onLoad({ filter: /@luxalgo\/vela\/dist\/chunk-P5CV6FJE\.js$/ }, async (args) => {
       let src = await readFile(args.path, 'utf8');
+      src = src.replace('return `dw-${this.seq}`;',
+        'return globalThis.__ncSyncGuardInstalled && globalThis.crypto?.randomUUID ? `dw-${crypto.randomUUID()}` : `dw-${this.seq}`;');
       const helper = `\nfunction raiseDrawingFlyout(menu) {\n  if (typeof menu.showPopover !== 'function') return;\n  const { left, top } = menu.getBoundingClientRect();\n  menu.setAttribute('popover', 'manual');\n  menu.style.position = 'fixed';\n  menu.style.inset = 'auto';\n  menu.style.margin = '0';\n  menu.style.color = 'inherit';\n  menu.style.left = left + 'px';\n  menu.style.maxWidth = Math.max(0, innerWidth - left - 6) + 'px';\n  menu.style.maxHeight = Math.max(0, innerHeight - 12) + 'px';\n  menu.showPopover();\n  menu.style.top = Math.max(6, Math.min(top, innerHeight - menu.getBoundingClientRect().height - 6)) + 'px';\n}\n`;
       const tvLineLabelPatch = `
     case "hline": {
