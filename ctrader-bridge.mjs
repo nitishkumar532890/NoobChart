@@ -1,4 +1,5 @@
 import { computeSessionBarBucket, getSessionAnchorUtcMs, resolveSymbolSession, isContiguousSessionBar, alignContiguousBars, computeCurrentMarketStatus } from './chart/market-sessions.js';
+import { repairCtraderMonthlyGaps } from './chart/ctrader-canonical.js';
 
 // Multi-broker cTrader Open API v2 JSON WebSocket bridge (Pepperstone, IC Markets, BlackBull, etc.)
 // Supports multiple trading accounts across one or more OAuth tokens, live spot streaming, and historical trendbars.
@@ -1812,8 +1813,21 @@ export function createCTraderClient({ getConfig, saveConfig, onTick }) {
     if (TF_TO_PERIOD[tfStr]) {
       // Use native cTrader H4/H12 directly so 4h/12h fetches 4,000 bars per RPC (~2.5yr) and reaches full broker genesis.
       const period = TF_TO_PERIOD[tfStr];
-      const out = await fetchTrendbarWindow(b, sym, period, { ...opts, limit });
-      return alignContiguousBars(out, PERIOD_MS[period], sym.symbolName, symType);
+      const nativeBucketType = period >= 10 ? 'fx_1700' : symType;
+      let out = await fetchTrendbarWindow(b, sym, period, { ...opts, limit });
+      // Repair missing historical Monthly candles (e.g. Pepperstone/ICM 2022-08, BlackBull USOIL 2026-02)
+      // using exact original D1 / H4 broker candles without inventing prices.
+      if (period === 14 && out.length >= 2 && opts.anchor !== 'from') {
+        out = await repairCtraderMonthlyGaps(b.brokerKey, sym.symbolName, out, async (subTf, wFrom, wTo, wLim) => {
+          const p = subTf === '240' ? 10 : 12;
+          const req = { limit: wLim, priority: opts.priority || 'urgent' };
+          if (wFrom != null) req.from = wFrom;
+          if (wTo != null) req.to = wTo;
+          return fetchTrendbarWindow(b, sym, p, req).catch(() => []);
+        });
+        out = out.slice(-limit);
+      }
+      return alignContiguousBars(out, PERIOD_MS[period], sym.symbolName, nativeBucketType);
     }
 
     // Handle multi-month / multi-week / multi-day / multi-hour / arbitrary custom minutes natively

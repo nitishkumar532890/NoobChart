@@ -1,6 +1,12 @@
 import { timeframeToMs, computeTvBarBucket } from './custom-tf-providers.js';
 import { createExnessProvider } from './exness-csv.js';
-import { resolveSymbolSession, getMarketCalendarWindows, computeSessionBarBucket, isContiguousSessionBar } from './market-sessions.js';
+import { resolveSymbolSession, getMarketCalendarWindows, computeSessionBarBucket } from './market-sessions.js';
+import {
+  normalizeBrokerBars,
+  repairCtraderMonthlyGaps,
+  shouldBlockIntradaySseGap,
+  canSnapCtraderOpen,
+} from './ctrader-canonical.js';
 
 function createSseTickHub(streamUrl, brokerFilter = '') {
   let es = null;
@@ -76,12 +82,10 @@ function createBarSubscription(hub, getBaseLastBar, ticker, timeframe, onBar, hi
         const prevBar = (cur && cur.time < bucket)
           ? cur
           : (baseLast && Number.isFinite(baseLast.time) && baseLast.time < bucket ? baseLast : null);
-        const canSnapOpen = Boolean(
-          prevBar &&
-          Number.isFinite(prevBar.close) &&
-          isContiguousSessionBar(prevBar.time, bucket, intervalMs, ticker, hintedType)
-        );
-        const open = canSnapOpen ? prevBar.close : price;
+        // Never emit a floating SSE candle across skipped open-market intraday bars
+        // (e.g. stale disk-cached 1m bar under a fresh live tick).
+        if (shouldBlockIntradaySseGap(prevBar, bucket, intervalMs, ticker, hintedType)) return;
+        const open = canSnapCtraderOpen(prevBar, bucket, intervalMs, ticker, bucketType) ? prevBar.close : price;
         cur = { time: bucket, open, high: Math.max(open, price), low: Math.min(open, price), close: price, volume: 1 };
       }
     }
@@ -114,7 +118,7 @@ async function fetchBrokerBarsWithRetry(url, opts = {}, timeoutMs = 20_000) {
         await new Promise((r) => setTimeout(r, 550 * (attempt + 1)));
         continue;
       }
-      return bars;
+      return normalizeBrokerBars(bars);
     } catch (err) {
       lastErr = err;
       if (attempt < 2) await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
@@ -263,7 +267,7 @@ export function createHybridExnessProvider(csvStore) {
         const newest = bars[bars.length - 1];
         if (!prev || opts.to == null || newest.time >= prev.time) lastBarBySeries.set(k, newest);
       }
-      return bars;
+      return normalizeBrokerBars(bars);
     },
     subscribe(ticker, timeframe, onBar) {
       const seriesKey = `${String(ticker).toUpperCase()}:${timeframe}`;
@@ -338,7 +342,7 @@ export function createOandaProvider() {
         const newest = bars[bars.length - 1];
         if (!prev || newest.time >= prev.time) lastBarBySeries.set(k, newest);
       }
-      return bars;
+      return normalizeBrokerBars(bars);
     },
     subscribe(ticker, timeframe, onBar) {
       const seriesKey = `${String(ticker).toUpperCase()}:${timeframe}`;
@@ -471,14 +475,25 @@ export function createCtraderProvider(brokerKey = 'pepperstone', displayName = '
       if (opts.to != null) qs.set('to', String(opts.to));
       if (opts.anchor) qs.set('anchor', String(opts.anchor));
       const url = apiUrl(`/api/ctrader/bars?${qs.toString()}`);
-      const bars = await fetchBrokerBarsWithRetry(url, opts, Number(opts.limit) > 10_000 ? 45_000 : 25_000);
+      let bars = await fetchBrokerBarsWithRetry(url, opts, Number(opts.limit) > 10_000 ? 45_000 : 25_000);
+      const tfCanon = String(timeframe || '15').trim();
+      if ((tfCanon === 'M' || tfCanon === '1M') && bars.length >= 2 && opts.anchor !== 'from') {
+        const limitNum = Math.max(1, Number(opts.limit) || 350);
+        bars = await repairCtraderMonthlyGaps(brokerKey, ticker, bars, async (subTf, from, to, lim) => {
+          const sqs = new URLSearchParams({ broker: brokerKey, symbol: ticker, tf: subTf, limit: String(lim) });
+          if (from != null) sqs.set('from', String(from));
+          if (to != null) sqs.set('to', String(to));
+          return fetchBrokerBarsWithRetry(apiUrl(`/api/ctrader/bars?${sqs.toString()}`), { from, to }, 20_000);
+        });
+        if (bars.length > limitNum) bars = bars.slice(-limitNum);
+      }
       if (bars.length && (opts.to == null || bars[bars.length - 1].time >= Date.now() - 12 * 3_600_000)) {
         const k = `${String(ticker).toUpperCase()}:${timeframe}`;
         const prev = lastBarBySeries.get(k);
         const newest = bars[bars.length - 1];
         if (!prev || opts.to == null || newest.time >= prev.time) lastBarBySeries.set(k, newest);
       }
-      return bars;
+      return normalizeBrokerBars(bars);
     },
     subscribe(ticker, timeframe, onBar) {
       const seriesKey = `${String(ticker).toUpperCase()}:${timeframe}`;
@@ -594,7 +609,7 @@ export function createIndiaYahooProvider() {
         const newest = bars[bars.length - 1];
         if (!prev || newest.time >= prev.time) lastBarBySeries.set(k, newest);
       }
-      return bars;
+      return normalizeBrokerBars(bars);
     },
     subscribe(ticker, timeframe, onBar) {
       const seriesKey = `${String(ticker).toUpperCase()}:${timeframe}`;

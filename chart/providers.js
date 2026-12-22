@@ -206,13 +206,13 @@ export const blackbullProvider = createBlackBullProvider();
 export const indiaProvider = createIndiaYahooProvider();
 
 const LIVE_BAR_CACHE_TTL_MS = 6_000;
-const LIVE_BAR_STALE_MS = 120_000;
+const LIVE_BAR_STALE_MS = 30_000;
 const BAR_CACHE_TTL_MS = 180_000;
 const BAR_CACHE_STALE_MS = 600_000;
 const MAX_CACHE_ENTRIES = 96;
 const MAX_CACHED_BARS = 120_000;
 const DESKTOP_DISK_TTL_MS = 24 * 60 * 60 * 1000;
-const DESKTOP_DISK_LIVE_TTL_MS = 180_000;
+const DESKTOP_DISK_LIVE_TTL_MS = 30_000;
 const L1_SYMS_PREFIX = 'nc_l1_syms_v1_';
 const L1_SYMS_TTL_MS = 86_400_000;
 const barCache = new Map();
