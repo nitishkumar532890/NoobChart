@@ -13,6 +13,6 @@ finish().catch(()=>{
   history.replaceState(null,'','/auth/callback');
   document.querySelector('[data-cb-spin]').hidden=true;
   document.querySelector('[data-cb-err]').hidden=false;
-  document.querySelector('[data-cb-msg]').textContent='Google sign-in did not finish. Retry in this browser tab or start a new sign-in in Worker 2.';
+  document.querySelector('[data-cb-msg]').textContent='Google sign-in did not finish. Retry in this browser tab or start a new sign-in in NoobChart.';
   document.querySelector('[data-cb-fallback]').href='/login?desktop_handoff='+encodeURIComponent(getDesktopHandoffNonce())+'&next=/chart';
 });

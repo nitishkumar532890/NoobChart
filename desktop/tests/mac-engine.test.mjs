@@ -8,7 +8,7 @@ import path from 'node:path';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'nc-worker2-test-'));
+const root = await fs.mkdtemp(path.join(os.tmpdir(), 'nc-desktop-test-'));
 let engine, url, handoffPort;
 before(async () => {
   const socket = net.createServer().listen(0,'127.0.0.1');
@@ -29,7 +29,7 @@ after(async () => {
   if(engine?.exitCode===null) {engine.kill();await once(engine,'exit');}
   await fs.rm(root,{recursive:true,force:true});
 });
-test('Worker 2 browser handoff accepts noobchart.com origin, is single use, and closes ephemeral port after take',async()=>{
+test('NoobChart desktop browser handoff accepts noobchart.com origin, is single use, and closes ephemeral port after take',async()=>{
   const nonce='a'.repeat(32), tokens={nonce,access_token:'test-access',refresh_token:'test-refresh'};
   const native={'x-w2-key':'fixture-key','content-type':'application/json'};
   const post=(targetUrl,route,headers=native,body={nonce})=>fetch(targetUrl+'/auth-'+route,{method:'POST',headers,body:JSON.stringify(body)});

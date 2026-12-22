@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="$(cat "$ROOT/VERSION" | tr -d '[:space:]')"
 OUT_DIR="$ROOT/desktop/build"
-APP_NAME="NoobChart Worker 2.app"
+APP_NAME="NoobChart.app"
 # Stage outside iCloud Drive so Finder metadata cannot race the ad-hoc signature.
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/noobchart-w2.XXXXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
@@ -58,11 +58,11 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>com.noobchart.desktop.worker2</string>
+  <string>com.noobchart.desktop</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>NoobChart Worker 2</string>
+  <string>NoobChart</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -77,7 +77,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <array>
     <dict>
       <key>CFBundleURLName</key>
-      <string>com.noobchart.desktop.worker2.auth</string>
+      <string>com.noobchart.desktop.auth</string>
       <key>CFBundleURLSchemes</key>
       <array>
         <string>noobchart</string>
@@ -96,7 +96,7 @@ EOF
 xattr -cr "$APP_DIR"
 codesign --force --sign - "$APP_DIR"
 codesign --verify --strict "$APP_DIR"
-ditto -c -k --keepParent --norsrc "$APP_DIR" "$OUT_DIR/NoobChart-Worker2-Intel.zip"
+ditto -c -k --keepParent --norsrc "$APP_DIR" "$OUT_DIR/NoobChart-Intel.zip"
 rm -rf "$OUT_DIR/$APP_NAME"
 ditto --norsrc "$APP_DIR" "$OUT_DIR/$APP_NAME"
 codesign --verify "$OUT_DIR/$APP_NAME"

@@ -1,4 +1,4 @@
-// Mac-only runtime sync guard for NoobChart Worker 2.
+// Mac-only runtime sync guard for NoobChart.
 // Injected at document start before hosted workspace-cloud.mjs & market-chart.js.
 // Fixes:
 //  1) Deleted drawings resurrecting from stale localStorage, Telegram GET, legacy nc_chart_drawings,

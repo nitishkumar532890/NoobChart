@@ -12,7 +12,7 @@ for(const f of ['login.html','signup.html','auth/callback.html','design-tokens.c
 }
 await build({entryPoints:{'auth-page':'auth-page.js','auth-callback':'desktop/login-callback.js'},bundle:true,format:'esm',supported:{'template-literal':false},minify:true,outdir,
  nodePaths:(process.env.NODE_PATH||'').split(':').filter(Boolean),
- plugins:[{name:'worker2-login',setup(b){
+ plugins:[{name:'desktop-login',setup(b){
    b.onLoad({filter:/google-popup\.mjs$/},({path})=>{
      const source=fs.readFileSync(path,'utf8');
      const from=source.indexOf('export async function completeDesktopHandoff');
@@ -29,7 +29,7 @@ await build({entryPoints:{'auth-page':'auth-page.js','auth-callback':'desktop/lo
          document.body.replaceChildren();
          const msg=document.createElement('h2');
          msg.style.cssText='font:500 18px system-ui;text-align:center;padding:15vh 1rem';
-         msg.textContent=res.ok?'Return to NoobChart Worker 2 to finish signing in. You can close this tab.':'Link expired. Start sign-in again in NoobChart Worker 2.';
+         msg.textContent=res.ok?'Return to NoobChart to finish signing in. You can close this tab.':'Link expired. Start sign-in again in NoobChart.';
          document.body.append(msg);
          return true;
        }

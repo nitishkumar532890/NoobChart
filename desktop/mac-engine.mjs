@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.NC_MAC_ENGINE_PORT || 45112);
-const CACHE_DIR = process.env.NC_MAC_CACHE_DIR || path.join(os.homedir(), 'Library', 'Caches', 'com.noobchart.desktop.worker2', 'bars');
+const CACHE_DIR = process.env.NC_MAC_CACHE_DIR || path.join(os.homedir(), 'Library', 'Caches', 'com.noobchart.desktop', 'bars');
 const APP_VERSION = (process.env.NC_VERSION || 'v.1.1.1.66').trim();
 const inferTier = () => {
   const explicit = String(process.env.NC_DEVICE_TIER || '').trim().toLowerCase();
@@ -184,7 +184,7 @@ function sendJson(res, status, data, origin = '') {
 // The native app alone creates and consumes handoffs (X-W2-Key protected).
 // The hosted https://www.noobchart.com login page posts tokens to /auth-handoff
 // on an ephemeral 127.0.0.1:45110 listener (active only while sign-in waits) or
-// on the primary Worker 2 port. No credentials are written to disk.
+// on the primary NoobChart port. No credentials are written to disk.
 const appSecret = process.env.NC_W2_KEY;
 delete process.env.NC_W2_KEY;
 const HANDOFF_PORT = Number(process.env.NC_HANDOFF_PORT ?? 45110);
@@ -481,7 +481,7 @@ server.keepAliveTimeout = 65_000;
 
 // A bind conflict must never shut down another app's engine.
 server.on('error', err => {
-  console.error('[NoobChart Worker 2]', err.message);
+  console.error('[NoobChart]', err.message);
   process.exit(1);
 });
 

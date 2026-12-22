@@ -252,7 +252,7 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
         )
         win.backgroundColor = NSColor(calibratedRed: 0.043, green: 0.055, blue: 0.078, alpha: 1.0)
         wv.underPageBackgroundColor = NSColor(calibratedRed: 0.043, green: 0.055, blue: 0.078, alpha: 1.0)
-        win.title = isPopup ? "NoobChart Sign In" : "NoobChart Worker 2"
+        win.title = isPopup ? "NoobChart Sign In" : "NoobChart"
         win.tabbingMode = isPopup ? .disallowed : .preferred
         win.collectionBehavior = [.fullScreenPrimary]
         if !isPopup && url == nil {
@@ -381,7 +381,7 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
     // MARK: - Window Titles, OAuth Popups & Downloads
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if let title = webView.title, !title.isEmpty {
-            window?.title = title + " · Worker 2"
+            window?.title = title
         }
         if pendingDesktopLogin != nil {
             flushPendingDesktopLogin()
@@ -501,7 +501,7 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
             self.recordMintedNonce(nonce)
             self.lastBrowserLaunchAt = now
 
-            // Ensure noobchart:// auth callback routes back to Worker 2 for this sign-in.
+            // Ensure noobchart:// auth callback routes back to NoobChart for this sign-in.
             AppDelegate.shared?.ensureUrlSchemeRegisteredToSelf()
 
             self.loginTask = Task { @MainActor [weak self] in
@@ -842,7 +842,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
         let cachePath = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("com.noobchart.desktop.worker2/urlcache").path
+            .appendingPathComponent("com.noobchart.desktop/urlcache").path
         URLCache.shared = URLCache(memoryCapacity: 16 * 1024 * 1024, diskCapacity: 64 * 1024 * 1024, diskPath: cachePath)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.ensureUrlSchemeRegisteredToSelf()
@@ -1028,7 +1028,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func showAbout(_ sender: Any?) {
         let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.66"
         let alert = NSAlert()
-        alert.messageText = "NoobChart Worker 2 (Intel x86_64)"
+        alert.messageText = "NoobChart (Intel x86_64)"
         alert.informativeText = "Version \(ver)\nHybrid Native macOS WebKit/Metal + Instant Local Shell + SSD Bar Cache Engine."
         alert.runModal()
     }

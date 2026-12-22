@@ -1,4 +1,4 @@
-// Build a single self-contained chart-standalone.html from public/ so NoobChart Worker 2
+// Build a single self-contained chart-standalone.html from public/ so NoobChart
 // opens instantaneously (<0.5s) via WKWebView.loadSimulatedRequest at origin https://www.noobchart.com
 // with zero Vercel CSS/JS/font revalidation stalls (live assets serve max-age=0, must-revalidate).
 import fs from 'node:fs';

@@ -20,7 +20,7 @@ const DRAWINGS_BY_SYMBOL_KEY = 'noobchart_drawings_by_symbol_v1';
 const HIDE_ALL_KEY = 'noobchart_hide_all_drawings_v1';
 const LOCK_ALL_KEY = 'noobchart_lock_all_drawings_v1';
 const MAX_STORED_SYMBOLS = 120;
-const worker2 = Boolean(globalThis.__ncSyncGuardInstalled);
+const isDesktop = Boolean(globalThis.__ncSyncGuardInstalled);
 
 function promoteSavedTabs(store) {
   const guard = globalThis.__ncSyncGuardApi;
@@ -113,7 +113,7 @@ function flushSymbolStoreNow() {
 function writeSymbolStore(map, { immediate = false } = {}) {
   try {
     const keys = Object.keys(map);
-    if (!worker2 && keys.length > MAX_STORED_SYMBOLS) {
+    if (!isDesktop && keys.length > MAX_STORED_SYMBOLS) {
       keys
         .sort((a, b) => (map[a]?.updatedAt || 0) - (map[b]?.updatedAt || 0))
         .slice(0, keys.length - MAX_STORED_SYMBOLS)
@@ -671,7 +671,7 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
   // Persist current chart/symbol drawings & restore when switching symbols
   const persistCurrentSymbolDrawings = (symKey = activeSymbolKey, { immediateBroadcast = false, forceBroadcast = false } = {}) => {
     if (!symKey || isSwappingSymbol || (isApplyingGlobalSync() && !forceBroadcast)) return;
-    if (worker2 && (pendingSymbolSwap || symKey !== activeSymbolKey)) return;
+    if (isDesktop && (pendingSymbolSwap || symKey !== activeSymbolKey)) return;
     if (saveTimer) {
       window.clearTimeout(saveTimer);
       saveTimer = 0;
@@ -687,7 +687,7 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
         if (!isSync && d?.props?.ncCellId && String(d.props.ncCellId) !== cellId) return false;
         return true;
       });
-      const metadata = worker2 ? new Map((ud.drawings || []).map(d=>[d.id,d.props])) : null;
+      const metadata = isDesktop ? new Map((ud.drawings || []).map(d=>[d.id,d.props])) : null;
       const stamped = {
         version: snap.version || 1,
         drawings: filtered.map((d) => ({
@@ -699,7 +699,7 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
         })),
       };
       const sk = scopeKeyFor(symKey);
-      if (worker2) {
+      if (isDesktop) {
         const previous = loadDrawingsForScope(sk);
         // A workspace that is still mounting, switching markets or being
         // destroyed cannot author a deletion. Only a user edit can clear it.
@@ -719,7 +719,7 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
         if (peerHasAny) return;
       }
       hadLiveDrawings = stamped.drawings.length > 0;
-      const savedTs = saveDrawingsForScope(sk, stamped, { immediate: forceBroadcast || (worker2 && immediateBroadcast) });
+      const savedTs = saveDrawingsForScope(sk, stamped, { immediate: forceBroadcast || (isDesktop && immediateBroadcast) });
       lastSymbolEditTs = Math.max(lastSymbolEditTs, savedTs || Date.now());
       stamped.updatedAt = savedTs;
       if (globalOn() && (syncActive() || isPrimaryNow()) && (!isApplyingRemoteSync && (!isApplyingGlobalSync() || forceBroadcast)) && sk === symKey) {
@@ -761,7 +761,7 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
             remote = await cloudSync.pullDrawings(symKey);
           }
           if (destroyed || sequence !== loadSequence || canonicalSymbolKey(chart.market?.symbol || cell.symbol) !== symKey) return;
-          if (worker2 && loadDrawingsForScope(sk).hasEntry) return;
+          if (isDesktop && loadDrawingsForScope(sk).hasEntry) return;
           if (Array.isArray(remote) && remote.length > 0) {
             doc = { version: 1, drawings: remote, hasEntry: true };
             saveDrawingsForScope(sk, doc);
@@ -777,11 +777,11 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
             return peerSym === symKey && (peer.chart?.drawings?.all?.()?.length || 0) > 0;
           })?.chart?.drawings?.toJSON?.()?.drawings
         : null;
-      if ((!worker2 || !doc.hasEntry) && isSync && Array.isArray(peerDrawings) && peerDrawings.length > 0 && (!doc.drawings || doc.drawings.length === 0)) {
+      if ((!isDesktop || !doc.hasEntry) && isSync && Array.isArray(peerDrawings) && peerDrawings.length > 0 && (!doc.drawings || doc.drawings.length === 0)) {
         doc = { version: 1, drawings: peerDrawings, hasEntry: true };
       }
       const currentInChart = chart.drawings?.toJSON?.()?.drawings || [];
-      if (!worker2 && isSync && (!doc.drawings || doc.drawings.length === 0) && currentInChart.length > 0) {
+      if (!isDesktop && isSync && (!doc.drawings || doc.drawings.length === 0) && currentInChart.length > 0) {
         const hasSyncedCopy = currentInChart.some((d) => !d?.props?.ncSymbol || canonicalSymbolKey(d.props.ncSymbol) === symKey);
         if (hasSyncedCopy) {
           stampLiveDrawings(symKey);
@@ -832,14 +832,14 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
       const sameIds =
         localForSym.drawings.length === inChart.length &&
         localForSym.drawings.every((d, idx) => Boolean(d?.id) && inChart[idx]?.id === d.id);
-      if (!sameIds || foreignInChart || (worker2 && drawingsContentHash(inChart)!==drawingsContentHash(localForSym.drawings))) {
-        if (worker2 || !(isSync && localForSym.drawings.length === 0 && !allowLegacyFallback)) {
+      if (!sameIds || foreignInChart || (isDesktop && drawingsContentHash(inChart)!==drawingsContentHash(localForSym.drawings))) {
+        if (isDesktop || !(isSync && localForSym.drawings.length === 0 && !allowLegacyFallback)) {
           void loadSymbolDrawingsIntoChart(activeSymbolKey);
         }
       } else {
         stampLiveDrawings(activeSymbolKey);
       }
-    } else if ((!allowLegacyFallback || !globalOn()) && inChart.length > 0 && !worker2) {
+    } else if ((!allowLegacyFallback || !globalOn()) && inChart.length > 0 && !isDesktop) {
       // Secondary chart cell or independent Global Sync OFF tab/window with no scoped drawings yet must stay isolated
       void loadSymbolDrawingsIntoChart(activeSymbolKey);
     } else if (inChart.length > 0) {
@@ -863,7 +863,7 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
       saveTimer = 0;
       persistCurrentSymbolDrawings(activeSymbolKey);
     }
-    if (!worker2 || storeWriteTimer) flushSymbolStoreNow();
+    if (!isDesktop || storeWriteTimer) flushSymbolStoreNow();
   };
   const flushRegistry = (window.__ncFlushDrawingStores ??= new Set());
   flushRegistry.add(flushPendingDrawings);
@@ -875,7 +875,7 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
         if (!created.props || typeof created.props !== 'object') created.props = {};
         if (activeSymbolKey) created.props.ncSymbol = activeSymbolKey;
         created.props.ncCellId = cellId;
-        if (worker2 && !isSwappingSymbol && !isApplyingGlobalSync() && !window.__ncActiveWorkspace?.drawingSyncBusy) {
+        if (isDesktop && !isSwappingSymbol && !isApplyingGlobalSync() && !window.__ncActiveWorkspace?.drawingSyncBusy) {
           created.props.ncCreatedAt = created.props.ncUpdatedAt = Date.now();
         }
       }
@@ -890,7 +890,7 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
     }
   });
   chart.on('drawing:edited', ({ id } = {}) => {
-    if (worker2 && !isSwappingSymbol && !isApplyingGlobalSync() && !window.__ncActiveWorkspace?.drawingSyncBusy) {
+    if (isDesktop && !isSwappingSymbol && !isApplyingGlobalSync() && !window.__ncActiveWorkspace?.drawingSyncBusy) {
       const edited = ud.drawings?.find(d => d.id === id);
       if (edited) (edited.props ??= {}).ncUpdatedAt = Date.now();
     }
@@ -936,7 +936,7 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
     const incomingKey = canonicalSymbolKey(ev?.symbol || chart.market?.symbol || cell.symbol);
     if (incomingKey && activeSymbolKey && incomingKey !== activeSymbolKey) {
       persistCurrentSymbolDrawings(activeSymbolKey);
-      if (!worker2) activeSymbolKey = incomingKey;
+      if (!isDesktop) activeSymbolKey = incomingKey;
       else { loadSequence++; isSwappingSymbol = false; }
       pendingSymbolSwap = incomingKey;
     }
@@ -958,7 +958,7 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
     const loadedKey = canonicalSymbolKey(symbol || chart.market?.symbol || cell.symbol);
     const hasBars = Boolean(bars > 0 || (Array.isArray(r.bars) && r.bars.length > 0));
     awaitingDataLoad = !hasBars;
-    if (worker2 && pendingSymbolSwap && loadedKey !== pendingSymbolSwap && loadedKey !== canonicalSymbolKey(chart.market?.symbol)) return;
+    if (isDesktop && pendingSymbolSwap && loadedKey !== pendingSymbolSwap && loadedKey !== canonicalSymbolKey(chart.market?.symbol)) return;
     if (loadedKey && (pendingSymbolSwap === loadedKey || (activeSymbolKey && loadedKey !== activeSymbolKey))) {
       if (activeSymbolKey && loadedKey !== activeSymbolKey) {
         persistCurrentSymbolDrawings(activeSymbolKey);
@@ -1152,7 +1152,7 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
   window.addEventListener('keydown', onKeyDown);
 
   const onCloudHydrated = () => {
-    if (worker2 && storeWriteTimer) flushSymbolStoreNow();
+    if (isDesktop && storeWriteTimer) flushSymbolStoreNow();
     invalidateSymbolStoreCache();
     hideAll = getHideAllDrawings();
     lockAll = getLockAllDrawings();
@@ -1294,7 +1294,7 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
     }
     const ws = window.__ncActiveWorkspace;
     const isActiveCell = ws?.active?.id === cell.id || isPrimaryNow();
-    if (worker2) {
+    if (isDesktop) {
       if (active) {
         const store = readSymbolStore();
         if (promoteSavedTabs(store)) writeSymbolStore(store,{immediate:true});
@@ -1358,8 +1358,8 @@ export function installDrawingRules(cell, { cloudSync, onSyncDrawingsCanvas, isD
     }
     if (globalToggleWaitTimer) window.clearTimeout(globalToggleWaitTimer);
     if (saveTimer) window.clearTimeout(saveTimer);
-    if (!worker2 || saveTimer) persistCurrentSymbolDrawings(activeSymbolKey);
-    if (!worker2 || storeWriteTimer) flushSymbolStoreNow();
+    if (!isDesktop || saveTimer) persistCurrentSymbolDrawings(activeSymbolKey);
+    if (!isDesktop || storeWriteTimer) flushSymbolStoreNow();
     origDestroy?.();
   };
 }

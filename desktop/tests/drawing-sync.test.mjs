@@ -22,7 +22,7 @@ function browser() {
   return localStorage;
 }
 
-test('Worker 2 restores all tabs with one switch and new tabs inherit it', async()=>{
+test('NoobChart desktop restores all tabs with one switch and new tabs inherit it', async()=>{
   const storage=browser();
   storage.setItem('noobchart_tabs_state_v1:other', JSON.stringify({
     activeTabId:'first', tabs:[{id:'first',globalSync:false},{id:'second',globalSync:false}],

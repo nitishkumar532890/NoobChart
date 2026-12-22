@@ -1,5 +1,5 @@
 // TradingView-parity Long/Short Position engine, organized left drawing rail,
-// and restored Favorite Drawing Tools star button + floating bar (Mac Worker 2 only).
+// and restored Favorite Drawing Tools star button + floating bar (Mac desktop only).
 (() => {
   if (!window.__NC_DESKTOP__ || !location.pathname.startsWith('/chart') || window.__ncTvTools) return;
   window.__ncTvTools = true;

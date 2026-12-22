@@ -33,7 +33,7 @@ const EXTRA_CLOUD_KEYS = [
 const keys = new Set([...BASE_CLOUD_KEYS, ...EXTRA_CLOUD_KEYS]);
 const APPEARANCE_KEY = 'noobchart_appearance_v1';
 const native = window.localStorage;
-const worker2 = Boolean(globalThis.__ncSyncGuardInstalled);
+const isDesktop = Boolean(globalThis.__ncSyncGuardInstalled);
 const DRAWINGS = 'noobchart_drawings_by_symbol_v1';
 let drawingReadAt = 0;
 let drawingError = false;
@@ -49,7 +49,7 @@ function drawingState() {
 function drawingChanged() {
   window.dispatchEvent(new CustomEvent('noobchart:drawings-hydrated'));
 }
-if (worker2) window.__ncDrawingCloudState = drawingState;
+if (isDesktop) window.__ncDrawingCloudState = drawingState;
 let accountId;
 let accessToken = null;
 let client;
@@ -96,7 +96,7 @@ async function telegramWorkspace(query = {}, options = {}) {
     accessToken = null;
     try {
       const { data: refreshed } = await client.auth.refreshSession();
-      if (refreshed?.session?.access_token && (!worker2 || refreshed.session.user?.id === accountId)) {
+      if (refreshed?.session?.access_token && (!isDesktop || refreshed.session.user?.id === accountId)) {
         accessToken = refreshed.session.access_token;
         return telegramWorkspace(query, { ...options, _retriedAuth: true, syncToken: true });
       }
@@ -145,7 +145,7 @@ function dedupeCloudDrawingsList(list) {
 function mergeDrawingsMapJson(localRaw, remoteRaw) {
   if (!localRaw) return remoteRaw;
   if (!remoteRaw) return localRaw;
-  if (worker2 && window.__ncSyncGuardApi) return window.__ncSyncGuardApi.mergeDrawingsMaps(localRaw,remoteRaw);
+  if (isDesktop && window.__ncSyncGuardApi) return window.__ncSyncGuardApi.mergeDrawingsMaps(localRaw,remoteRaw);
   try {
     const localMap = JSON.parse(localRaw);
     const remoteMap = JSON.parse(remoteRaw);
@@ -244,7 +244,7 @@ function queue(key, contents) {
     return;
   }
   pending.set(key, contents);
-  if (worker2 && key === DRAWINGS) emitCloudState();
+  if (isDesktop && key === DRAWINGS) emitCloudState();
   try { native.setItem(cacheKey('pending:' + key), JSON.stringify(contents)); } catch {}
   schedule(150);
 }
@@ -364,7 +364,7 @@ async function flush({ keepalive = false } = {}) {
       accessToken = token;
     }
     const pushEntry = async ([key, contents]) => {
-      const drawings = worker2 && key === DRAWINGS;
+      const drawings = isDesktop && key === DRAWINGS;
       if (drawings && sendingDrawings) return;
       if (drawings) sendingDrawings = true;
       try {
@@ -595,13 +595,13 @@ export const scopedStorage = {
     if (!accountId) {
       const k = `nc-account:${uid}:` + key;
       const cur = native.getItem(k);
-      const contents = worker2 && key === DRAWINGS ? mergeDrawingsMapJson(cur, String(value)) : String(value);
+      const contents = isDesktop && key === DRAWINGS ? mergeDrawingsMapJson(cur, String(value)) : String(value);
       if (cur === contents) return;
       native.setItem(k, contents);
       if (BASE_CLOUD_KEYS.has(key)) try { native.setItem(`nc-account:${uid}:pending:` + key, JSON.stringify(contents)); } catch {}
       return;
     }
-    const contents = worker2 && key === DRAWINGS
+    const contents = isDesktop && key === DRAWINGS
       ? mergeDrawingsMapJson(this.getItem(key),String(value)) : String(value);
     if (this.getItem(key) === contents) return;
     values.set(key, contents);
@@ -627,7 +627,7 @@ export async function startWorkspaceCloud(supabase) {
   accountId = data.session?.user?.id;
   accessToken = data.session?.access_token || null;
   client.auth.onAuthStateChange((event, session) => {
-    if (worker2 && session?.user?.id !== accountId) {
+    if (isDesktop && session?.user?.id !== accountId) {
       accessToken = null;
     } else if (session?.access_token) accessToken = session.access_token;
     if (event !== 'INITIAL_SESSION' && session?.user?.id !== accountId) setTimeout(() => location.reload());
@@ -672,7 +672,7 @@ export async function startWorkspaceCloud(supabase) {
     remoteEntries = await readIndex(5_000);
     const indexed = new Set(remoteEntries.map(row => row.entry_key));
     cloudInitialized = indexed.size > 0;
-    if (worker2 && !indexed.has(DRAWINGS) && !values.has(DRAWINGS)) drawingReadAt = Date.now();
+    if (isDesktop && !indexed.has(DRAWINGS) && !values.has(DRAWINGS)) drawingReadAt = Date.now();
     const knownEntries = remoteEntries.filter(row => keys.has(row.entry_key));
     const priorityEntries = knownEntries.filter(row => PRIORITY_CLOUD_KEYS.has(row.entry_key));
     const deferredEntries = knownEntries.filter(row => !PRIORITY_CLOUD_KEYS.has(row.entry_key));
@@ -747,7 +747,7 @@ export async function startWorkspaceCloud(supabase) {
     if (values.get(rawKey) === ev.newValue) return;
     values.set(rawKey, ev.newValue);
     if (rawKey === DRAWINGS) {
-      if (worker2) drawingChanged();
+      if (isDesktop) drawingChanged();
       return;
     }
     window.dispatchEvent(new CustomEvent('noobchart:cloud-hydrated'));
@@ -757,7 +757,7 @@ export async function startWorkspaceCloud(supabase) {
     else if (document.visibilityState === 'hidden') void flushWorkspaceCloudNow({ keepalive: true });
   });
   window.addEventListener('online', () => schedule(100));
-  if (worker2) {
+  if (isDesktop) {
     // Only poll the index while visible. A matching revision avoids
     // downloading history, and an edit in progress always takes precedence.
     let checking = false;

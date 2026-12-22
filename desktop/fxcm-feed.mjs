@@ -29,7 +29,7 @@ export { isPhantomWeekendStub };
 const DEFAULT_AZURE_ENDPOINT='https://20.219.188.206.nip.io/api/fxcm/market';
 const customEndpoint=String(process.env.NC_FXCM_FEED_URL||'').trim();
 const endpoint=resolveFeedEndpoint(customEndpoint,DEFAULT_AZURE_ENDPOINT);
-const fxcmDir=join(homedir(),'Library/Application Support/NoobChart-Worker2/FXCM');
+const fxcmDir=join(homedir(),'Library/Application Support/NoobChart/FXCM');
 const keyPath=join(fxcmDir,'azure.key');
 const metaPath=join(fxcmDir,'azure.symbols-v1');
 
