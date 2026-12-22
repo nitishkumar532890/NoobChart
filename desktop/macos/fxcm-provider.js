@@ -2,7 +2,7 @@
   if (!window.__NC_DESKTOP__ || !location.pathname.startsWith('/chart') || window.__w2fx) return;
   window.__w2fx=true;
   let sharedBackendState=[
-    {id:'fxcm',label:'FXCM',source:'Altare Amsterdam',phase:'connecting'},
+    {id:'fxcm',label:'FXCM',source:'Local Mac',phase:'connecting'},
   ];
   function mountBackend(cfg){
   const tierCfg=()=>window.__ncDeviceTier?.config||null;
@@ -557,7 +557,7 @@
     const statusText=p=>p==='ready'?'Ready':p==='connecting'?'Connecting':p==='loading'?'Loading':p;
     const summary=sharedBackendState.map(b=>b.label+' ('+b.source+'): '+statusText(b.phase)).join(' | ');
     const found=group.querySelector('[data-fxcm]');
-    const hint=phase==='ready'?cfg.label+' · '+catalog.size+' symbols · '+summary:phase==='unpaired'?'FXCM feed is not paired on this Mac':cfg.label+' · '+phase;
+    const hint=phase==='ready'?cfg.label+' · '+catalog.size+' symbols · '+summary:phase==='unpaired'?'FXCM feed is not paired on this Mac':phase==='keychain-error'?'FXCM Keychain access denied':cfg.label+' · '+phase;
     if(found){if(found.title!==hint)found.title=hint;return true}
     const chip=peer.cloneNode(false);
     chip.dataset.fxcm='1';chip.textContent=cfg.label;chip.title=hint;
@@ -931,13 +931,13 @@
   async function ensureCatalogReady(){
     await list();
     if(catalog.size)return true;
-    // Fail fast for terminal offline states instead of stalling 25s silently.
-    const maxAttempts=['unpaired','session-failed','launch-failed'].includes(phase)?0:
-      ['loading','connecting'].includes(phase)?24:2;
+    // Fail fast for terminal offline states instead of stalling silently.
+    const maxAttempts=['unpaired','keychain-error','session-failed','launch-failed'].includes(phase)?0:
+      ['loading','connecting'].includes(phase)?60:2;
     for(let i=0;i<maxAttempts&&!catalog.size;i++){
       await new Promise(resolve=>setTimeout(resolve,phase==='connecting'?700:500));
       await list();
-      if(['unpaired','session-failed','launch-failed'].includes(phase))break;
+      if(['unpaired','keychain-error','session-failed','launch-failed'].includes(phase))break;
     }
     return catalog.size>0;
   }

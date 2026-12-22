@@ -1,8 +1,9 @@
-import {readFileSync,writeFileSync} from 'node:fs';
+import {readFileSync,writeFileSync,existsSync} from 'node:fs';
 import {monthIndex} from './fxcm/altare-months.mjs';
 import {calendarHistory,monthlyPreview} from './fxcm/calendar-history.mjs';
 import {historyReader} from './fxcm/history-reader.mjs';
 import {historyStore} from './fxcm/history-store.mjs';
+import {createLocalTransport} from './fxcm/local-transport.mjs';
 import {
   TF_MINUTES,
   tfStepMs,
@@ -24,20 +25,24 @@ import {homedir} from 'node:os';
 
 export { isPhantomWeekendStub };
 
-// Host-agnostic upstream URL: switch between Altare, Azure, Hetzner, Railway, Fly, or local
-// via NC_FXCM_FEED_URL without changing any sanitization or self-healing code.
-const endpoint=resolveFeedEndpoint(process.env.NC_FXCM_FEED_URL);
+// Local Mac FXCM transport is the default (zero Altare dependency). An explicit
+// NC_FXCM_FEED_URL env var may still override it for testing or custom private hosts.
+const customEndpoint=String(process.env.NC_FXCM_FEED_URL||'').trim();
+const endpoint=customEndpoint?resolveFeedEndpoint(customEndpoint,''):'';
 const fxcmDir=join(homedir(),'Library/Application Support/NoobChart-Worker2/FXCM');
 const keyPath=join(fxcmDir,'cloud.key');
+const localMetaPath=join(fxcmDir,'local.symbols-v1');
 
 function sanitizeAndSortBars(rows, tf = '', symbol = '') {
   return canonicalizeBars(rows, tf, symbol);
 }
 
-// The WebView receives only quotes and bars. The VM credential stays in this process.
+// The WebView receives only quotes and bars. FXCM Keychain credentials stay inside FXSession.
 export function createFeed(enabled=false) {
+  const useRemote=Boolean(endpoint);
   let key='';
-  if(enabled)try{key=readFileSync(keyPath,'utf8').trim()}catch{}
+  if(enabled&&useRemote)try{key=readFileSync(keyPath,'utf8').trim()}catch{}
+  const local=useRemote?null:createLocalTransport(enabled,{fxcmDir});
   const pending=new Map(), lastQuotes=new Map(), lastGoodLive=new Map();
   const rememberGoodLive=(symbol,tf,bars)=>{
     if(!Array.isArray(bars)||bars.length<20||isLiveTailStale(bars,tf,Date.now(),symbol))return;
@@ -91,6 +96,24 @@ export function createFeed(enabled=false) {
     }else s.err++;
   }
   async function page(p,timeout=9500){
+    if(!useRemote){
+      if(!enabled)return {phase:'offline'};
+      if(!['symbols','ticks','bars'].includes(p.op))return {phase:'invalid'};
+      const t0=Date.now();
+      try{
+        const d=await local.query(p);
+        if(p.op==='bars'&&d?.phase==='ready'&&Array.isArray(d.bars)){
+          const origLen=d.bars.length, origFirst=d.bars[0]?.time;
+          const q=lastQuotes.get(p.symbol);
+          d.bars=canonicalizeBars(d.bars,p.tf,p.symbol,{refPrice:q?.bid||0});
+          if(!d.bars.length&&origLen>0&&origLen<=2&&Number.isFinite(origFirst))d.droppedStubTime=origFirst;
+        }
+        note('fxcm',p.op,Date.now()-t0,d);
+        return d;
+      }catch{
+        const d={phase:'offline'};note('fxcm',p.op,Date.now()-t0,d);return d;
+      }
+    }
     if(!/^[a-f0-9]{64}$/.test(key))return {phase:enabled?'unpaired':'offline'};
     if(!['symbols','ticks','bars'].includes(p.op))return {phase:'invalid'};
     const params=new URLSearchParams();
@@ -121,17 +144,23 @@ export function createFeed(enabled=false) {
     pending.set(url,request);
     return request;
   }
+  const hasFeed=()=>useRemote?/^[a-f0-9]{64}$/.test(key):Boolean(enabled&&local?.isAvailable?.());
   const store=historyStore(dirname(keyPath));
   const history=historyReader(calendarHistory(page,{store}),{store});
   const charts=recentCharts(paired,Date.now,true,sym=>lastQuotes.get(sym)?.bid||0,(sym,tf,from,end,lim)=>history.readForward(sym,tf,from,end,lim));
   function paired(p,timeout){
-    if(!/^[a-f0-9]{64}$/.test(key))return Promise.resolve({phase:enabled?'unpaired':'offline'});
+    if(!hasFeed())return Promise.resolve({phase:enabled?'unpaired':'offline'});
     return history.page(p,timeout);
   }
-  const metaPath=keyPath+'.symbols-v29';
+  const metaPath=useRemote?keyPath+'.symbols-v29':localMetaPath;
   let meta;
   const backends=()=>[
-    {id:'fxcm',label:'FXCM',source:describeFeedHost(endpoint),phase:/^[a-f0-9]{64}$/.test(key)?'ready':'unpaired'},
+    {
+      id:'fxcm',
+      label:'FXCM',
+      source:useRemote?describeFeedHost(endpoint):'Local Mac',
+      phase:useRemote?(/^[a-f0-9]{64}$/.test(key)?'ready':'unpaired'):(local?.getPhase?.()||'offline'),
+    },
   ];
   async function healLive(bars,tf,symbol,limit){
     // A stale SDK page can trigger four serial lower-TF calls. Request the
@@ -166,11 +195,11 @@ export function createFeed(enabled=false) {
     return {...result,bars:[...result.bars.slice(0,-1),bar]};
   }
   async function request(p){
-    if(p.op==='backends')return {phase:key?'ready':'offline',backends:backends()};
+    if(p.op==='backends')return {phase:hasFeed()?(useRemote?'ready':local.getPhase()):'offline',backends:backends()};
     // Speculative requests share foreground work, but never change the saved chart.
     if(p.op==='warm'&&Object.hasOwn(TF_MINUTES,p.tf)&&/^[A-Z0-9._-]{1,48}$/.test(p.symbol))
       return charts.query({op:'bars',symbol:p.symbol,tf:p.tf,to:0,limit:300,warm:true});
-    if(p.op==='preview'&&key&&Object.hasOwn(TF_MINUTES,p.tf)&&/^[A-Z0-9._-]{1,48}$/.test(p.symbol)){
+    if(p.op==='preview'&&hasFeed()&&Object.hasOwn(TF_MINUTES,p.tf)&&/^[A-Z0-9._-]{1,48}$/.test(p.symbol)){
       const snap=await history.currentSnapshot(p.symbol,p.tf,p.limit);
       if(!snap.length&&p.tf==='M'){
         const quote=lastQuotes.get(p.symbol);
@@ -180,7 +209,7 @@ export function createFeed(enabled=false) {
       if(!snap.length||isLiveTailStale(snap,p.tf,Date.now(),p.symbol))return {bars:[]};
       return {bars:snap};
     }
-    if(p.op==='symbols'&&key&&meta&&Date.now()-meta.at<86400000)return {...meta.data,backends:backends()};
+    if(p.op==='symbols'&&hasFeed()&&meta&&Date.now()-meta.at<86400000&&(useRemote||local?.getPhase?.()==='ready'))return {...meta.data,backends:backends()};
     if(p.op==='bars'&&!Number(p.to)&&!Number(p.from)&&meta&&
         Object.hasOwn(TF_MINUTES,p.tf)&&meta.data.symbols.some(s=>s.ticker===p.symbol)&&
         (meta.symbol!==p.symbol||meta.tf!==p.tf)&&Number(p.limit||300)>=100){
@@ -214,7 +243,7 @@ export function createFeed(enabled=false) {
     return p.op==='symbols'?{...res,backends:backends()}:res;
   }
   // Establish the connection and fetch metadata while WebKit loads the chart.
-  if(enabled&&key){
+  if(enabled&&hasFeed()){
     // Persist only the instrument list and last chart selection. Always request fresh prices.
     try{
       const m=JSON.parse(readFileSync(metaPath,'utf8'));
@@ -222,22 +251,22 @@ export function createFeed(enabled=false) {
          Object.hasOwn(TF_MINUTES,m.tf)&&m.data.symbols.some(s=>s.ticker===m.symbol))meta=m;
     }catch{}
     void charts.query({op:'symbols'}).then(data=>{
-      if(!key||data.phase!=='ready'||!data.symbols?.length)return;
+      if(!hasFeed()||data.phase!=='ready'||!data.symbols?.length)return;
       meta={at:Date.now(),data,symbol:meta?.symbol||'XAUUSD',tf:meta?.tf||'1'};
       try{writeFileSync(metaPath,JSON.stringify(meta),{mode:0o600})}catch{}
     });
     const symbol=meta?.symbol||'XAUUSD',active=meta?.tf||'1';
-    void charts.query({op:'bars',symbol,tf:active,to:0});
-    // Use WebKit startup time for the most frequently selected intraday views.
-    // Only one extra request in flight, reusing the native page cache.
-    void (async()=>{
-      for(const tf of ['1','5','15']){
-        if(!key||meta?.symbol&&meta.symbol!==symbol)break;
-        if(tf!==active)await charts.query({op:'bars',symbol,tf,to:0});
-      }
-    })().catch(()=>{});
+    if(useRemote){
+      void charts.query({op:'bars',symbol,tf:active,to:0});
+      void (async()=>{
+        for(const tf of ['1','5','15']){
+          if(!hasFeed()||meta?.symbol&&meta.symbol!==symbol)break;
+          if(tf!==active)await charts.query({op:'bars',symbol,tf,to:0});
+        }
+      })().catch(()=>{});
+    }
   }
-  return {query,status:()=>({backends:backends(),telemetry}),close(){key='';pending.clear();lastQuotes.clear();lastGoodLive.clear();fgQueue.length=0;bgQueue.length=0;history.close();charts.close()}};
+  return {query,status:()=>({backends:backends(),telemetry}),close(){key='';local?.close?.();pending.clear();lastQuotes.clear();lastGoodLive.clear();fgQueue.length=0;bgQueue.length=0;history.close();charts.close()}};
 }
 
 // Per-engine cache shared by app windows. No session keys or quotes on disk.

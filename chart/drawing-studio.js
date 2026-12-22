@@ -1,5 +1,5 @@
 import { drawingTypes } from '@luxalgo/vela/plugin';
-import { getNativeRenderer, applyImmediatePan, frameReadableView, isChartAtResetPosition } from './perf-optimizer.js';
+import { getNativeRenderer, applyImmediatePan, frameReadableView, isChartAtResetPosition, isChartDetachedFromLive } from './perf-optimizer.js';
 import { cloudSync } from './supabase-sync.js';
 import { confirmDeleteTemplate } from './vela-templates.js';
 import { flushWorkspaceCloudNow, scopedStorage as localStorage } from '../workspace-cloud.mjs';
@@ -231,6 +231,32 @@ export class DrawingStudioController {
       if (!chart) return;
       const act = btn.dataset.nav;
       if (act === 'reset') {
+        if (isChartDetachedFromLive(chart) && chart.market?.symbol) {
+          const orch = chart.orchestrator;
+          const feedObj = orch?.feed?.inner || orch?.feed;
+          const loader = typeof feedObj?.loadRange === 'function'
+            ? feedObj.loadRange(chart.market.symbol, chart.market.timeframe, { limit: 500 })
+            : typeof chart.setMarket === 'function'
+              ? chart.setMarket({ symbol: chart.market.symbol, timeframe: chart.market.timeframe, force: true })
+              : null;
+          if (loader) {
+            void Promise.resolve(loader)
+              .then((res) => {
+                const nextBars = Array.isArray(res) ? res : res?.bars;
+                if (Array.isArray(nextBars) && nextBars.length && typeof orch?.setBarSeries === 'function') {
+                  orch.setBarSeries(nextBars, { preserveView: false });
+                  orch.notifySessionsBars?.('history');
+                  orch.startLive?.();
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                frameReadableView(chart);
+                this.syncResetButton(chart);
+              });
+            return;
+          }
+        }
         frameReadableView(chart);
         this.syncResetButton(chart);
         return;
@@ -267,7 +293,8 @@ export class DrawingStudioController {
     if (!resetBtn) return;
     const targetChart = chart || this.navHostCell?.chart || this.getWorkspace()?.active?.chart;
     const atReset = isChartAtResetPosition(targetChart);
-    if (this._ncLastResetHidden === atReset) return;
+    if (this._ncLastResetChart === targetChart && this._ncLastResetHidden === atReset) return;
+    this._ncLastResetChart = targetChart;
     this._ncLastResetHidden = atReset;
     if (resetBtn.hidden !== atReset) resetBtn.hidden = atReset;
     const resetGroup = this._ncResetGroupEl || (this._ncResetGroupEl = resetBtn.closest('.nc-nav-group'));

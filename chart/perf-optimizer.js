@@ -54,15 +54,45 @@ export function applyImmediatePan(r, vp, opts = {}) {
   }
 }
 
+export function computeResetViewport(chart) {
+  const r = getNativeRenderer(chart);
+  if (!r?.coords) return null;
+  const n = r.coords.barCount;
+  const w = r.coords.width;
+  if (n <= 0 || w <= 0) return null;
+  const targetBars = Math.max(68, Math.min(125, Math.floor((w - 20) / 8.0)));
+  const visibleBars = Math.min(n, targetBars);
+  const rightOffset = Math.max(8, r.scene?.style?.margins?.right ?? 10);
+  const rawSpacing = w / ((visibleBars + rightOffset) * (r.coords.spacingScale || 1));
+  return r.clampViewport(rawSpacing, rightOffset);
+}
+
+export function isChartDetachedFromLive(chart) {
+  if (!chart || chart.replay?.state?.active || chart.__ncReplayHoldView) return false;
+  const orch = chart.orchestrator;
+  if (!orch) return false;
+  if (orch.live === false) return true;
+  const raw = orch.rawBars;
+  if (!Array.isArray(raw) || !raw.length) return false;
+  const lastTime = Number(raw[raw.length - 1]?.time || 0);
+  if (!(lastTime > 0)) return false;
+  const tf = String(chart.market?.timeframe || '15').toUpperCase();
+  const isMonth = tf === 'M' || tf === '1M';
+  const isWeek = tf === 'W' || tf === '1W';
+  const maxStaleMs = isMonth ? 45 * 86_400_000 : isWeek ? 14 * 86_400_000 : 7 * 86_400_000;
+  return Date.now() - lastTime > maxStaleMs;
+}
+
 export function isChartAtResetPosition(chart) {
   const r = getNativeRenderer(chart);
   if (!r?.coords || !r.coords.barCount) return true;
-  const anchor = r.__ncResetAnchor;
+  if (isChartDetachedFromLive(chart)) return false;
+  const anchor = r.__ncResetAnchor || computeResetViewport(chart);
   if (!anchor) return true;
   const vp = r.coords.getViewport();
   const atTime =
-    Math.abs(vp.rightOffset - anchor.rightOffset) <= 0.18 &&
-    Math.abs(vp.barSpacing - anchor.barSpacing) / Math.max(0.5, anchor.barSpacing) <= 0.015;
+    Math.abs(vp.rightOffset - anchor.rightOffset) <= 0.5 &&
+    Math.abs(vp.barSpacing - anchor.barSpacing) / Math.max(0.5, anchor.barSpacing) <= 0.03;
   if (!atTime) return false;
   if (r.autoScale === false) return false;
   const panes = r.scene?.panes;
@@ -84,6 +114,9 @@ export function frameReadableView(chart) {
   const n = r.coords.barCount;
   const w = r.coords.width;
   if (n <= 0 || w <= 0) return false;
+  r.__ncFlingCtrl?.stop?.();
+  r.animator?.stop?.();
+  r.panVelocity = 0;
 
   chart.renderer?.set?.('autoScale', true);
   for (const pane of r.scene?.panes?.values?.() || []) pane.manualScale = null;
@@ -245,7 +278,9 @@ export function optimizeChartInstance(cell, { isDrawingsSyncActive }) {
           if (!inReplay && ((!opts?.preserveView && (!hadInit || r.__ncResetMarketKey !== marketKey)) || underfilled)) {
             frameReadableView(chart);
           } else {
-            if (curVp) r.__ncResetAnchor = { barSpacing: curVp.barSpacing, rightOffset: curVp.rightOffset };
+            // Never save a scrolled-back viewport as the reset anchor; keep the real TradingView default framing.
+            const defAnchor = computeResetViewport(chart);
+            if (defAnchor) r.__ncResetAnchor = { barSpacing: defAnchor.barSpacing, rightOffset: defAnchor.rightOffset };
             r.__ncResetMarketKey = marketKey;
             r.__ncNotifyResetSync?.();
           }
