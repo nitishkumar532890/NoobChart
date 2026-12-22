@@ -85,12 +85,12 @@ test('mac-engine blocks DNS rebinding Host headers, unauthenticated /bars access
   assert.equal((await rawReq('GET', '/bars?key=b3:test')).status, 403);
   assert.equal((await rawReq('POST', '/bars', { 'content-type': 'application/json' }, '{}')).status, 403);
   // Authenticated bad schema rejected with 400
-  const bad = JSON.stringify({ key: 'b4:XAUUSD:15', bars: [{ time: 'bad', open: 1, high: 1, low: 1, close: 1 }] });
+  const bad = JSON.stringify({ key: 'b5:XAUUSD:15', bars: [{ time: 'bad', open: 1, high: 1, low: 1, close: 1 }] });
   assert.equal((await rawReq('POST', '/bars', { 'content-type': 'application/json', 'x-w2-key': 'fixture-key' }, bad)).status, 400);
   // Authenticated valid bar round-trip succeeds
-  const valid = JSON.stringify({ key: 'b4:XAUUSD:15', bars: [{ time: Date.now(), open: 3600, high: 3605, low: 3598, close: 3602, volume: 1 }] });
+  const valid = JSON.stringify({ key: 'b5:XAUUSD:15', bars: [{ time: Date.now(), open: 3600, high: 3605, low: 3598, close: 3602, volume: 1 }] });
   assert.equal((await rawReq('POST', '/bars', { 'content-type': 'application/json', 'x-w2-key': 'fixture-key' }, valid)).status, 200);
-  const got = await rawReq('GET', '/bars?key=b4:XAUUSD:15', { 'x-w2-key': 'fixture-key' });
+  const got = await rawReq('GET', '/bars?key=b5:XAUUSD:15', { 'x-w2-key': 'fixture-key' });
   assert.equal(got.status, 200);
   assert.equal(JSON.parse(got.body).ok, true);
   // Health exposes tier

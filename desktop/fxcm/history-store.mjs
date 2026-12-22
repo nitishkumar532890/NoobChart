@@ -9,7 +9,7 @@ export function historyStore(dir){
   const pending=new Set();
   const file=k=>{
     const prefix=k.endsWith('|verified')?'verified-v2-':k.endsWith('|month')?'month-days-v1-':
-      /\|[DWM](?:\||$)/.test(k)?'history-v34-':'history-v32-';
+      /\|[DWM](?:\||$)/.test(k)?'history-v35-':'history-v32-';
     return join(dir,prefix+(k.endsWith('|back')?'back-':'')+(createHash('sha256').update(k).digest()[0]%24)+'.json');
   };
   return {

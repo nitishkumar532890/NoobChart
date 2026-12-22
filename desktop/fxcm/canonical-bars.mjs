@@ -93,11 +93,122 @@ export function isCorruptedBar(b, tf = '', symbol = '', prev = null) {
   if (prev && Number.isFinite(prev.close) && prev.close > 0) {
     const openJump = Math.abs(b.open - prev.close) / prev.close;
     const closeSnap = Math.abs(b.close - prev.close) / prev.close;
-    if (tfStr !== 'M' && (b.open === b.low || b.open === b.high) && openJump > 0.25 && closeSnap < 0.05) return true;
+    if ((b.open === b.low || b.open === b.high) && openJump > 0.25 && closeSnap < 0.05) return true;
     if (isIntraday && (b.open === b.low || b.open === b.high) && openJump > 0.20 && closeSnap < 0.03) return true;
-    if (tfStr !== 'M' && isFlatZeroVolBar(b) && Math.abs(b.close - prev.close) / prev.close > 0.20) return true;
+    if (isFlatZeroVolBar(b) && Math.abs(b.close - prev.close) / prev.close > 0.20) return true;
+    // Strip orphaned FXCM Demo echo stubs left after multi-month history jumps (e.g. NAS100/SPX500/US30 M
+    // jumping from 2016-02 straight to a flat 2026-11-30 bar carrying the 2016-03 open price).
+    if (tfStr === 'M' && isFlatZeroVolBar(b) && b.time - prev.time > 65 * 86_400_000) return true;
   }
   return false;
+}
+
+const DAY_MS = 86_400_000;
+const NY_DTF = (() => {
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23',
+    });
+  } catch { return null; }
+})();
+const nyOffsetCache = new Map();
+
+function nyParts(ms) {
+  let y = 0, m = 0, d = 0, h = 0;
+  for (const p of NY_DTF.formatToParts(new Date(ms))) {
+    if (p.type === 'year') y = +p.value;
+    else if (p.type === 'month') m = +p.value;
+    else if (p.type === 'day') d = +p.value;
+    else if (p.type === 'hour') h = (+p.value) % 24;
+  }
+  return { y, m, d, h };
+}
+
+export function nyTradingMs(ms) {
+  const hr = Math.floor(ms / 3_600_000);
+  let offset = nyOffsetCache.get(hr);
+  if (offset === undefined) {
+    if (!NY_DTF) offset = 2 * 3_600_000;
+    else {
+      const { y, m, d, h } = nyParts(hr * 3_600_000);
+      offset = Date.UTC(y, m - 1, d, h) - hr * 3_600_000 + 7 * 3_600_000;
+    }
+    if (nyOffsetCache.size > 512) nyOffsetCache.delete(nyOffsetCache.keys().next().value);
+    nyOffsetCache.set(hr, offset);
+  }
+  return ms + offset;
+}
+
+export function nyTradingDayIndex(ms) {
+  return Math.floor(nyTradingMs(ms) / DAY_MS);
+}
+
+export function nyTradingWeekIndex(ms) {
+  // 1970-01-04 (Sun) is epoch day 3; aligns with FXCM Sat 17:00 NY (Sat 22:00 UTC EST / 21:00 EDT) weekly bars.
+  return Math.floor((nyTradingDayIndex(ms) - 3) / 7);
+}
+
+export function nyTradingMonthIndex(ms) {
+  const d = new Date(nyTradingMs(ms));
+  return d.getUTCFullYear() * 12 + d.getUTCMonth();
+}
+
+function nyTradingDayStartUtcMs(dayIdx) {
+  const target = new Date(dayIdx * DAY_MS);
+  const y = target.getUTCFullYear();
+  const m = target.getUTCMonth() + 1;
+  const d = target.getUTCDate();
+  const prevEveUtc = Date.UTC(y, m - 1, d - 1, 17, 0, 0);
+  if (!NY_DTF) return prevEveUtc + 5 * 3_600_000;
+  const p = nyParts(prevEveUtc);
+  let exact = prevEveUtc + (prevEveUtc - Date.UTC(p.y, p.m - 1, p.d, p.h));
+  const p2 = nyParts(exact);
+  const diff = prevEveUtc - Date.UTC(p2.y, p2.m - 1, p2.d, p2.h);
+  if (diff) exact += diff;
+  return exact;
+}
+
+export function nyTradingDayStartMs(dayIdx) {
+  return nyTradingDayStartUtcMs(dayIdx);
+}
+
+export function nyTradingWeekStartMs(weekIdx) {
+  return nyTradingDayStartUtcMs(weekIdx * 7 + 3);
+}
+
+function isGlobalFxHolidayDay(dayIdx) {
+  const dt = new Date(dayIdx * DAY_MS);
+  const m = dt.getUTCMonth() + 1;
+  const d = dt.getUTCDate();
+  return (m === 1 && d === 1) || (m === 12 && d === 25);
+}
+
+export function expectedLiveDayIndex(now = Date.now()) {
+  const nyMs = nyTradingMs(now);
+  let dIdx = Math.floor(nyMs / DAY_MS);
+  const msIntoDay = nyMs - dIdx * DAY_MS;
+  const dow = new Date(dIdx * DAY_MS).getUTCDay();
+  // Allow 2h rollover grace after 17:00 NY (19:00 NY / 00:00 UTC) so CFD commodities/indices opening at 18:00 NY are not falsely flagged.
+  if (dow === 6) dIdx -= 1;
+  else if (dow === 0) dIdx -= 2;
+  else if (msIntoDay < 2 * 3_600_000) dIdx -= dow === 1 ? 3 : 1;
+  for (let i = 0; i < 6; i++) {
+    const curDow = new Date(dIdx * DAY_MS).getUTCDay();
+    if (curDow === 0 || curDow === 6 || isGlobalFxHolidayDay(dIdx)) dIdx -= 1;
+    else break;
+  }
+  return dIdx;
+}
+
+export function expectedLiveWeekIndex(now = Date.now()) {
+  const dIdx = expectedLiveDayIndex(now);
+  return Math.floor((dIdx - 3) / 7);
+}
+
+export function expectedLiveMonthIndex(now = Date.now()) {
+  const dt = new Date(expectedLiveDayIndex(now) * DAY_MS);
+  return dt.getUTCFullYear() * 12 + dt.getUTCMonth();
 }
 
 export function medianClose(rows) {
@@ -153,8 +264,11 @@ export function canonicalizeBars(rows, tf = '', symbol = '', { now = Date.now(),
       out.pop();
     }
   }
-  if (refPrice > 0 && out.length <= 2) {
-    return stripOutlierStubsAgainstRef(out, refPrice);
+  if (refPrice > 0) {
+    if (out.length <= 2) return stripOutlierStubsAgainstRef(out, refPrice);
+    while (out.length > 0 && isFlatZeroVolBar(out[out.length - 1]) && Math.abs(out[out.length - 1].close - refPrice) / refPrice > 0.20) {
+      out.pop();
+    }
   }
   return out;
 }
@@ -162,12 +276,15 @@ export function canonicalizeBars(rows, tf = '', symbol = '', { now = Date.now(),
 export function isLiveTailStale(bars, tf, now = Date.now(), symbol = '') {
   if (!Array.isArray(bars) || !bars.length) return false;
   const tfStr = String(tf || '');
-  if (!Object.hasOwn(TF_MINUTES, tfStr) || ['D', 'W', 'M'].includes(tfStr)) return false;
+  if (!Object.hasOwn(TF_MINUTES, tfStr)) return false;
   // Equities trade regular hours only; never synthesize overnight equity candles.
   if (isEquitySymbol(symbol)) return false;
   if (isWeekendClosedUtc(now)) return false;
   const last = bars[bars.length - 1];
   if (!last || !Number.isFinite(last.time)) return true;
+  if (tfStr === 'W') return nyTradingWeekIndex(last.time) < expectedLiveWeekIndex(now);
+  if (tfStr === 'D') return nyTradingDayIndex(last.time) < expectedLiveDayIndex(now);
+  if (tfStr === 'M') return nyTradingMonthIndex(last.time) < expectedLiveMonthIndex(now);
   const step = tfStepMs(tfStr);
   return (now - last.time) >= Math.max(step * 2, 120_000);
 }

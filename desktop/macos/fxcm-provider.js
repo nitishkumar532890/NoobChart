@@ -300,10 +300,10 @@
     if(prev&&Number.isFinite(prev.close)&&prev.close>0){
       const openJump=Math.abs(b.open-prev.close)/prev.close;
       const closeSnap=Math.abs(b.close-prev.close)/prev.close;
-      if(tfStr!=='M'&&(b.open===b.low||b.open===b.high)&&openJump>0.25&&closeSnap<0.05)return true;
+      if((b.open===b.low||b.open===b.high)&&openJump>0.25&&closeSnap<0.05)return true;
       if(isIntraday&&(b.open===b.low||b.open===b.high)&&openJump>0.20&&closeSnap<0.03)return true;
       const isFlat=b.open===b.close&&b.high===b.low&&b.open===b.high;
-      if(tfStr!=='M'&&isFlat&&Math.abs(b.close-prev.close)/prev.close>0.20)return true;
+      if(isFlat&&Math.abs(b.close-prev.close)/prev.close>0.20)return true;
     }
     return false;
   }
@@ -364,7 +364,9 @@
         if(!subs.has(key))return;
         const fresh=cleanBars(res?.bars||[],tf,symbol);
         const tail=fresh.at(-1);
-        if(fresh.length>=20&&tail&&!hasMissingTradingGap(tail.time,Date.now(),tf,symbol)){
+        const cal=['D','W','M'].includes(tf);
+        const healedOk=tail&&(cal?(!tail.partial&&currentPeriod(tail,tf,Date.now(),symbol)):(fresh.length>=20&&!hasMissingTradingGap(tail.time,Date.now(),tf,symbol)));
+        if(healedOk){
           staleHealTries.delete(key);
           rememberMemo(symbol+':'+tf+':0',fresh,false);
           updateTail(key,tail);
@@ -832,6 +834,10 @@
     const step=tfStepMs(tf),t=nyTradingMs(q.time),off=t-q.time;
     const start=tf==='W'?(fxcmWeekIdx(q.time)*7+3)*86400000-off:Math.floor(t/step)*step-off;
     if(start<=prev.time||start>q.time||currentPeriod(prev,tf,q.time,symbol))return;
+    // Never fabricate a tiny floating flat dot (O=H=L=C=bid) hours/days into a D/W bar
+    // when FXCM Demo returned a stale higher-TF tail; only allow right at period rollover (<=5m).
+    if(tf==='W'&&q.time-(start+86400000)>300000)return;
+    if(tf==='D'&&q.time-start>300000)return;
     return {time:start,open:q.bid,high:q.bid,low:q.bid,close:q.bid,volume:0,partial:true};
   }
   function push(q,backlog=false){
@@ -953,8 +959,9 @@
     }
     if(liveTail&&(reqLimit<=300||cfg.primary)){
       const hit=barMemo.get(memoKey);
-      const ttl=tf==='D'||tf==='W'||tf==='M'?600000:120000;
-      if(hit&&(!cfg.primary||currentPeriod(hit.rows.at(-1),tf,Date.now(),symbol))&&(hit.rows.length>=reqLimit||hit.complete)&&Date.now()-hit.at<ttl){
+      const hitTail=hit?.rows?.at(-1);
+      const ttl=(tf==='D'||tf==='W'||tf==='M')?(hitTail?.partial?15000:600000):120000;
+      if(hit&&(!cfg.primary||currentPeriod(hitTail,tf,Date.now(),symbol))&&(hit.rows.length>=reqLimit||hit.complete)&&Date.now()-hit.at<ttl){
         const slice=hit.rows.slice(-reqLimit);
         const key=symbol+':'+tf;
         if((!heads.has(key)||cfg.primary&&heads.get(key).time<slice.at(-1)?.time)&&slice.length)updateTail(key,slice.at(-1));
@@ -1008,12 +1015,19 @@
           if(prior?.time===observed.time){
             rows.push({...prior,close:liveQ.bid,high:Math.max(prior.high,liveQ.bid),low:Math.min(prior.low,liveQ.bid)});
           }else rows.push(observed);
+        }else if(['D','W','M'].includes(tf)&&!isEquityTicker(symbol)&&!isWeekendClosedNow()){
+          tailIsStaleCliff=true;
+          scheduleStaleHeal(symbol,tf);
         }
       }
     }
-    if(isOpenEnd&&rows.length&&!tailIsStaleCliff&&hasMissingTradingGap(rows.at(-1).time,Date.now(),tf,symbol)){
-      tailIsStaleCliff=true;
-      scheduleStaleHeal(symbol,tf);
+    if(isOpenEnd&&rows.length&&!tailIsStaleCliff){
+      const calStale=['D','W','M'].includes(tf)&&!isEquityTicker(symbol)&&!isWeekendClosedNow()&&
+        !currentPeriod(rows.at(-1),tf,Date.now(),symbol)&&!['closed','holiday','pre','post'].includes(marketState(symbol,Date.now()));
+      if(calStale||hasMissingTradingGap(rows.at(-1).time,Date.now(),tf,symbol)){
+        tailIsStaleCliff=true;
+        scheduleStaleHeal(symbol,tf);
+      }
     }
     if(tf==='D'&&liveTail&&rows.length)recordDailyRef(symbol,rows);
     if(res?.phase==='ready'&&res.noData&&!rows.length&&toNum>0&&!fromNum&&anchor==='to'){
@@ -1216,7 +1230,7 @@
           (!hitTail||nowMs-hitTail.time>=Math.max(tfStepMs(tf)*2,120000));
         const badFlatPreview=isIntraday&&!isEquityTicker(symbol)&&isFlatZeroVolBar(hitTail)&&nowMs-hitTail.time>=tfStepMs(tf);
         const atomicFreshMs=tf==='D'||tf==='W'||tf==='M'?60000:12000;
-        if(hit?.rows?.length&&!badFlatPreview&&!staleHitTail&&qFresh&&nowMs-hit.at<atomicFreshMs&&(!cfg.primary||currentPeriod(hitTail,tf,nowMs,symbol))){
+        if(hit?.rows?.length&&!badFlatPreview&&!hitTail?.partial&&!staleHitTail&&qFresh&&nowMs-hit.at<atomicFreshMs&&(!cfg.primary||currentPeriod(hitTail,tf,nowMs,symbol))){
           const snap=hit.rows.slice(-target);
           preview=snap;
           onBatch?.([...snap]);

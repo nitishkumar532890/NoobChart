@@ -46,7 +46,8 @@ export function historyReader(remote,{now=Date.now,store}={}){
         return {phase:'ready',bars:hit.slice(-depth)};
       }
     }
-    const res=await remote({...p,depth:small?300:depth},timeout);
+    const reqTimeout=!to&&['D','W','M'].includes(p.tf)?Math.max(timeout,14500):timeout;
+    const res=await remote({...p,depth:small?300:depth},reqTimeout);
     if(closed||res?.phase!=='ready'||!res.bars?.length)return res;
     const rows=res.bars;
     if(to&&rows.at(-1).time>to)return res;

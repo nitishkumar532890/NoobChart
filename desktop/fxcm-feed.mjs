@@ -15,6 +15,9 @@ import {
   healStaleLiveTail,
   resolveFeedEndpoint,
   describeFeedHost,
+  nyTradingDayIndex,
+  nyTradingWeekIndex,
+  nyTradingMonthIndex,
 } from './fxcm/canonical-bars.mjs';
 import {join,dirname} from 'node:path';
 import {homedir} from 'node:os';
@@ -103,11 +106,8 @@ export function createFeed(enabled=false) {
         const d=r.ok?await r.json():{phase:r.status===403?'unpaired':'offline'};
         if(p.op==='bars'&&d?.phase==='ready'&&Array.isArray(d.bars)){
           const origLen=d.bars.length, origFirst=d.bars[0]?.time;
-          d.bars=sanitizeAndSortBars(d.bars,p.tf,p.symbol);
           const q=lastQuotes.get(p.symbol);
-          if(q&&d.bars.length<=2){
-            d.bars=stripOutlierStubsAgainstRef(d.bars,q.bid);
-          }
+          d.bars=canonicalizeBars(d.bars,p.tf,p.symbol,{refPrice:q?.bid||0});
           if(!d.bars.length&&origLen>0&&origLen<=2&&Number.isFinite(origFirst))d.droppedStubTime=origFirst;
         }
         note('fxcm',p.op,Date.now()-t0,d);
@@ -155,10 +155,13 @@ export function createFeed(enabled=false) {
   // rollover probes and open-ended cache refreshes. Never mutate history.
   async function query(p){
     const result=await request(p);
-    if(p.tf!=='M'||!['bars','preview','warm'].includes(p.op)||Number(p.to)||p.anchor==='from')return result;
+    if(!['M','W','D'].includes(p.tf)||!['bars','preview','warm'].includes(p.op)||Number(p.to)||p.anchor==='from')return result;
     const q=lastQuotes.get(p.symbol),tail=result?.bars?.at(-1);
-    if(!tail||!q||!(q.time<=Date.now()+1000&&Date.now()-q.time<12000)||
-        monthIndex(q.time)!==monthIndex(tail.time))return result;
+    if(!tail||!q||!(q.time<=Date.now()+1000&&Date.now()-q.time<18000))return result;
+    const same=p.tf==='M'?nyTradingMonthIndex(q.time)===nyTradingMonthIndex(tail.time)
+      :p.tf==='W'?nyTradingWeekIndex(q.time)===nyTradingWeekIndex(tail.time)
+      :nyTradingDayIndex(q.time)===nyTradingDayIndex(tail.time);
+    if(!same)return result;
     const bar={...tail,close:q.bid,high:Math.max(tail.high,q.bid),low:Math.min(tail.low,q.bid)};
     return {...result,bars:[...result.bars.slice(0,-1),bar]};
   }
@@ -396,8 +399,9 @@ export async function loadHistory(page,args,{from=0,limit=300,anchor='to',now=Da
   const staleInitial=bars.length>0&&!args.warm&&Number.isFinite(bars.at(-1)?.close)&&isLiveTailStale(bars,args.tf,now(),args.symbol);
   if(first?.phase==='ready'&&!isOnlyWeekendStub&&args.to===0&&(bars.length===0||staleInitial)&&Date.now()+1200<deadline){
     const step=tfStepMs(args.tf);
-    const acceptAgeMs=Math.max(step*5,300_000);
-    const isFreshEnough=list=>list.length>=Math.min(20,target)&&(!isLiveTailStale(list,args.tf,now(),args.symbol)||now()-list.at(-1).time<=acceptAgeMs);
+    const isCal=['D','W','M'].includes(String(args.tf||''));
+    const acceptAgeMs=isCal?0:Math.max(step*5,300_000);
+    const isFreshEnough=list=>list.length>=Math.min(20,target)&&(!isLiveTailStale(list,args.tf,now(),args.symbol)||(!isCal&&now()-list.at(-1).time<=acceptAgeMs));
     let best={res:first,raw:rawFirst,bars};
     const wave1=[Math.max(1,now()-1500),Math.max(1,now()-65000)];
     const wave2=[Math.max(1,now()-185000),Math.max(1,now()-300000)];
