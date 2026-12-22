@@ -19,7 +19,7 @@ const seeds=['EURUSD','XAUUSD','BTCUSD'];
 const steps={'1':1,'2':2,'3':3,'5':5,'15':15,'30':30,'60':60,'120':120,'240':240,D:1440,W:10080,M:43200};
 import {repairMonths,monthIndex} from './altare-months.mjs';
 export function createFeed(enabled=false) {
- const symbols=new Map(), quotes=new Map(), watches=new Set(), requests=new Map(), live=[];
+ const symbols=new Map(), quotes=new Map(), watches=new Set(), requests=new Map(), liveBySymbol=new Map();
  const cache=historyCache({fetchPage,expireOnRollover:true,quote:s=>watches.has(s)&&quotes.get(s)});
  const archive=historyRanges({budget:130000});
  // Serve adjacent historical ranges even when a new candle has shifted the cursor.
@@ -119,7 +119,10 @@ export function createFeed(enabled=false) {
      const tick={ticker,time,bid,ask,seq:++seq};
      if(Date.now()-time<10000)lastPushTick=Date.now();
      quotes.set(ticker,tick);cache.onTick(tick);
-     live.push(tick);if(live.length>3000)live.splice(0,500);
+     let ring=liveBySymbol.get(ticker);
+     if(!ring){ring=[];liveBySymbol.set(ticker,ring);}
+     ring.push(tick);
+     if(ring.length>200)ring.splice(0,ring.length-160);
    }
    if(type==='bar'&&requests.has(s)){
      const [time,open,high,low,close,volume]=v.map(Number);
@@ -130,7 +133,7 @@ export function createFeed(enabled=false) {
  }
  function start(){
    if(!enabled||closing||child)return;
-   phase='connecting';watches.clear();live.length=0;quotes.clear();symbols.clear();cache.clear();
+   phase='connecting';watches.clear();liveBySymbol.clear();quotes.clear();symbols.clear();cache.clear();
    child=spawn(process.env.JAVA_BIN,['-Djava.awt.headless=true','-Duser.timezone=UTC','-Xms32m','-Xmx192m','-XX:+UseG1GC','-cp','lib:lib/*','DemoFeed'],{stdio:['pipe','pipe','ignore'],env:{HOME:'/tmp',PATH:'/usr/bin:/bin'}});
    child.stdin.write(demo);
    child.stdin.on('error',()=>{});
@@ -225,9 +228,20 @@ export function createFeed(enabled=false) {
      if(wanted.size)activeSymbols=wanted;
      for(const t of wanted)watch(t);
      maybeSnapQuotes();
-     const since=Number(p.since)||0;
-     return {...status,seq,quotes:[...wanted].map(t=>quotes.get(t)).filter(Boolean),
-       ticks:live.filter(q=>q.seq>since&&wanted.has(q.ticker)&&q.time>Date.now()-60000)};
+     const since=Number.isFinite(Number(p.since))?Math.max(0,Number(p.since)):0;
+     const cutoff=Date.now()-60000;
+     const ticks=[];
+     for(const t of wanted){
+       const ring=liveBySymbol.get(t);
+       if(!ring)continue;
+       for(let i=ring.length-1;i>=0;i--){
+         const q=ring[i];
+         if(q.seq<=since||q.time<=cutoff)break;
+         ticks.push(q);
+       }
+     }
+     ticks.sort((a,b)=>a.seq-b.seq);
+     return {...status,seq,quotes:[...wanted].map(t=>quotes.get(t)).filter(Boolean),ticks};
    }
    if(p.op!=='bars'||phase!=='ready'||!symbols.has(ticker)||!Object.hasOwn(steps,p.tf))return status;
    watch(ticker);
@@ -275,9 +289,31 @@ export function createFeed(enabled=false) {
 }
 
 const feed=createFeed(true);
+// Shared pre-serialized / pre-gzipped response cache so 1,000 concurrent users
+// polling the same symbol/timeframe share a single serialization & compression pass.
+const respCache=new Map();
+const MAX_RESP_CACHE=160;
+const rateBuckets=new Map();
+function allowClientIp(ip){
+ const now=Date.now();
+ let b=rateBuckets.get(ip);
+ if(!b||now-b.start>=10000){
+  if(rateBuckets.size>4096){for(const [k,v] of rateBuckets){if(now-v.start>=10000)rateBuckets.delete(k);}}
+  b={start:now,count:0};rateBuckets.set(ip,b);
+ }
+ b.count++;
+ return b.count<=120;
+}
+function putRespCache(k,entry){
+ respCache.delete(k);respCache.set(k,entry);
+ if(respCache.size>MAX_RESP_CACHE)respCache.delete(respCache.keys().next().value);
+}
 const server=createServer(async(req,res)=>{
  res.setHeader('Cache-Control','private, no-store');
  res.setHeader('Content-Type','application/json');
+ res.setHeader('X-Content-Type-Options','nosniff');
+ res.setHeader('X-Frame-Options','DENY');
+ res.setHeader('Referrer-Policy','no-referrer');
  if(req.method==='GET'&&req.url==='/healthz'){
    const state=feed.health();
    const quote=state.quotes[0];
@@ -287,18 +323,49 @@ const server=createServer(async(req,res)=>{
  if(req.method!=='GET'||token.length!==auth.length||!timingSafeEqual(token,auth)){
    res.writeHead(403);return res.end('{}');
  }
+ const ip=String(req.headers['cf-connecting-ip']||req.socket.remoteAddress||'unknown').slice(0,64);
+ if(!allowClientIp(ip)){
+   res.setHeader('Retry-After','2');
+   res.writeHead(429);return res.end('{"phase":"rate-limited"}');
+ }
  try{
    const url=new URL(req.url,'http://localhost');
    if(url.pathname!=='/api/fxcm/market'||url.search.length>1000)throw Error();
    const args=Object.fromEntries(url.searchParams);
    if(!['symbols','ticks','bars'].includes(args.op))throw Error();
-   const body=JSON.stringify(await feed.query(args));
-   if(body.length>1500&&/\bgzip\b/.test(req.headers['accept-encoding']||'')){
+   if(args.symbol&&!/^[A-Za-z0-9.,_-]{1,220}$/.test(args.symbol))throw Error();
+   if(args.tf&&!Object.hasOwn(steps,args.tf))throw Error();
+   if(args.since&&!/^\d{1,16}$/.test(args.since))throw Error();
+   if(args.to&&!/^\d{1,16}$/.test(args.to))throw Error();
+   if(args.depth&&!/^\d{1,5}$/.test(args.depth))throw Error();
+   const wantsGzip=/\bgzip\b/.test(req.headers['accept-encoding']||'');
+   const canCache=args.op==='symbols'||args.op==='bars';
+   const cacheKey=canCache?`${args.op}|${args.symbol||''}|${args.tf||''}|${args.to||'0'}|${args.depth||'300'}`:'';
+   const now=Date.now();
+   if(canCache){
+     const hit=respCache.get(cacheKey);
+     if(hit&&now<hit.expires){
+       if(wantsGzip&&hit.gz){res.setHeader('Content-Encoding','gzip');return res.end(hit.gz);}
+       return res.end(hit.body);
+     }
+   }
+   const payload=await feed.query(args);
+   const body=JSON.stringify(payload);
+   const gz=body.length>1500?gzipSync(body,{level:1}):null;
+   if(canCache&&payload?.phase==='ready'){
+     const toNum=Number(args.to)||0;
+     const ttl=args.op==='symbols'?60_000:(toNum>0&&toNum<now-86400000?300_000:1_200);
+     putRespCache(cacheKey,{body,gz,expires:now+ttl});
+   }
+   if(wantsGzip&&gz){
      res.setHeader('Content-Encoding','gzip');
-     return res.end(gzipSync(body,{level:1}));
+     return res.end(gz);
    }
    res.end(body);
  }catch{res.writeHead(400);res.end('{}')}
 });
+server.headersTimeout=10_000;
+server.requestTimeout=20_000;
+server.keepAliveTimeout=65_000;
 server.listen(Number(process.env.PORT||8080),'0.0.0.0');
 process.once('SIGTERM',()=>{feed.close();server.close();setTimeout(()=>process.exit(),1500).unref()});

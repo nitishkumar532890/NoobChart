@@ -9,12 +9,63 @@ import path from 'node:path';
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.NC_MAC_ENGINE_PORT || 45112);
 const CACHE_DIR = process.env.NC_MAC_CACHE_DIR || path.join(os.homedir(), 'Library', 'Caches', 'com.noobchart.desktop.worker2', 'bars');
-const APP_VERSION = (process.env.NC_VERSION || 'v.1.1.1.55').trim();
-const MAX_MEM_ENTRIES = 128;
-const MAX_DISK_FILES = 240;
+const APP_VERSION = (process.env.NC_VERSION || 'v.1.1.1.56').trim();
+const inferTier = () => {
+  const explicit = String(process.env.NC_DEVICE_TIER || '').trim().toLowerCase();
+  if (explicit === 'lite' || explicit === 'normal' || explicit === 'ultra') return explicit;
+  const ramGB = os.totalmem() / (1024 ** 3);
+  const cores = os.cpus().length;
+  if (ramGB <= 6 || cores <= 4) return 'lite';
+  if (ramGB >= 16 && cores >= 10) return 'ultra';
+  return 'normal';
+};
+const DEVICE_TIER = inferTier();
+const MAX_MEM_ENTRIES = DEVICE_TIER === 'lite' ? 48 : DEVICE_TIER === 'ultra' ? 256 : 128;
+const MAX_DISK_FILES = DEVICE_TIER === 'lite' ? 96 : DEVICE_TIER === 'ultra' ? 360 : 240;
 const DISK_TTL_MS = 24 * 60 * 60 * 1000;
 const LIVE_DISK_TTL_MS = 25_000;
 const CACHE_EPOCH = 'b3';
+const MAX_BARS_BODY_BYTES = 4 * 1024 * 1024;
+const ALLOWED_HOSTS = new Set([`${HOST}:${PORT}`, `localhost:${PORT}`]);
+
+function safeKeyEqual(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string' || !expected) return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function isAllowedHost(req, expectedPort = PORT) {
+  const h = String(req.headers.host || '').toLowerCase();
+  return h === `${HOST}:${expectedPort}` || h === `localhost:${expectedPort}`;
+}
+
+function isValidBarArray(bars) {
+  if (!Array.isArray(bars) || bars.length === 0 || bars.length > 10_000) return false;
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i];
+    if (!b || typeof b !== 'object' || !Number.isFinite(b.time) || !Number.isFinite(b.open) ||
+        !Number.isFinite(b.high) || !Number.isFinite(b.low) || !Number.isFinite(b.close)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const pendingWrites = new Set();
+async function writeCacheAtomic(filePath, json) {
+  if (pendingWrites.has(filePath)) return;
+  pendingWrites.add(filePath);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await fs.writeFile(tmpPath, json, { mode: 0o600 });
+    await fs.rename(tmpPath, filePath);
+  } catch {
+    await fs.unlink(tmpPath).catch(() => {});
+  } finally {
+    pendingWrites.delete(filePath);
+  }
+}
 
 
 const memCache = new Map();
@@ -71,12 +122,12 @@ function setMem(key, entry) {
   }
 }
 
-async function readBody(req) {
+async function readBody(req, maxBytes = 16 * 1024 * 1024) {
   const chunks = [];
   let len = 0;
   for await (const chunk of req) {
     len += chunk.length;
-    if (len > 16 * 1024 * 1024) throw new Error('Payload too large');
+    if (len > maxBytes) throw new Error('Payload too large');
     chunks.push(chunk);
   }
   return Buffer.concat(chunks).toString('utf8');
@@ -262,7 +313,7 @@ async function browserLogin(req,res,route) {
     return res.end(data);
   }
   if(req.method!=='POST'||Number(req.headers['content-length']||Infinity)>32768) return finish(400);
-  const native=!req.headers.origin&&req.headers['x-w2-key']===appSecret;
+  const native=!req.headers.origin&&safeKeyEqual(req.headers['x-w2-key'],appSecret);
   if(!native) return finish(403);
   const {nonce}=JSON.parse(await readBody(req));
   if(typeof nonce!=='string'||!NONCE_RE.test(nonce))return finish(400);
@@ -292,6 +343,10 @@ const server = http.createServer(async (req, res) => {
   if(assets.has(route)||['/auth-start','/auth-handoff','/auth-take','/auth-cancel'].includes(route)){
     return browserLogin(req,res,route).catch(()=>{res.writeHead(400);res.end();});
   }
+  if (!isAllowedHost(req, PORT)) {
+    sendJson(res, 403, { ok: false, error: 'Forbidden host' }, '');
+    return;
+  }
   if (!isTrustedRequest(req)) {
     sendJson(res, 403, { ok: false, error: 'Untrusted origin rejected' }, '');
     return;
@@ -308,17 +363,18 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || '/', `http://${HOST}:${PORT}`);
     if (url.pathname === '/fxcm') {
-      if (!appSecret||origin||req.headers['x-w2-key']!==appSecret||req.method!=='GET')
+      if (!appSecret||origin||!safeKeyEqual(req.headers['x-w2-key'],appSecret)||req.method!=='GET')
         return sendJson(res,403,{ok:false},'');
       return sendJson(res,200,await fxcm.query(Object.fromEntries(url.searchParams)),'');
     }
     if (req.method === 'GET' && url.pathname === '/fxcm-status') {
-      return sendJson(res,200,{ok:true,version:APP_VERSION,...(fxcm.status?.()||{})},origin);
+      return sendJson(res,200,{ok:true,version:APP_VERSION,tier:DEVICE_TIER,...(fxcm.status?.()||{})},origin);
     }
     if (req.method === 'GET' && url.pathname === '/health') {
       sendJson(res, 200, {
         ok: true,
         version: APP_VERSION,
+        tier: DEVICE_TIER,
         arch: process.arch,
         platform: process.platform,
         cpus: os.cpus().length,
@@ -329,6 +385,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && url.pathname === '/bars') {
+      if (!appSecret || origin || !safeKeyEqual(req.headers['x-w2-key'], appSecret)) {
+        sendJson(res, 403, { ok: false }, '');
+        return;
+      }
       const key = url.searchParams.get('key') || '';
       const limit = Math.max(0, Math.min(10_000, Number(url.searchParams.get('limit') || 0)));
       if (!isValidBarKey(key) || !key.startsWith(`${CACHE_EPOCH}:`)) {
@@ -380,29 +440,44 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/bars') {
-      const raw = await readBody(req);
+      if (!appSecret || origin || !safeKeyEqual(req.headers['x-w2-key'], appSecret)) {
+        sendJson(res, 403, { ok: false }, '');
+        return;
+      }
+      if (Number(req.headers['content-length'] || 0) > MAX_BARS_BODY_BYTES) {
+        sendJson(res, 413, { ok: false, error: 'Payload too large' }, '');
+        return;
+      }
+      const raw = await readBody(req, MAX_BARS_BODY_BYTES);
       const parsed = JSON.parse(raw || '{}');
       const key = String(parsed.key || '');
       const bars = Array.isArray(parsed.bars) ? parsed.bars : [];
-      if (!isValidBarKey(key) || bars.length === 0 || bars.length > 10_000) {
-        sendJson(res, 400, { ok: false, error: 'Invalid payload' }, origin);
+      if (!isValidBarKey(key) || !key.startsWith(`${CACHE_EPOCH}:`) || !isValidBarArray(bars)) {
+        sendJson(res, 400, { ok: false, error: 'Invalid payload' }, '');
         return;
       }
       const entry = { at: Date.now(), bars };
       setMem(key, entry);
       stats.writes += 1;
       const filePath = path.join(CACHE_DIR, `${keyHash(key)}.json`);
-      void fs.writeFile(filePath, JSON.stringify({ key, ...entry })).catch(() => {});
+      void writeCacheAtomic(filePath, JSON.stringify({ key, ...entry }));
       if (stats.writes % 40 === 0) void pruneDiskCacheIfNeeded();
-      sendJson(res, 200, { ok: true, count: bars.length }, origin);
+      sendJson(res, 200, { ok: true, count: bars.length }, '');
       return;
     }
 
     sendJson(res, 404, { ok: false, error: 'Not found' }, origin);
   } catch (err) {
-    sendJson(res, 500, { ok: false, error: String(err?.message || err) }, origin);
+    if (err?.message === 'Payload too large') {
+      sendJson(res, 413, { ok: false, error: 'Payload too large' }, '');
+      return;
+    }
+    sendJson(res, 500, { ok: false, error: 'Internal error' }, '');
   }
 });
+server.headersTimeout = 10_000;
+server.requestTimeout = 20_000;
+server.keepAliveTimeout = 65_000;
 
 // A bind conflict must never shut down another app's engine.
 server.on('error', err => {

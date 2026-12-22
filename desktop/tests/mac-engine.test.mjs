@@ -65,3 +65,35 @@ test('removed broker endpoints are unavailable and the FXCM relay requires the n
   assert.equal((await fetch(url+'/mt5/status')).status,404);
   assert.equal((await fetch(url+'/fxcm?op=symbols')).status,403);
 });
+
+test('mac-engine blocks DNS rebinding Host headers, unauthenticated /bars access, and invalid bar payloads',async()=>{
+  const netMod = await import('node:http');
+  const port = Number(new URL(url).port);
+  const rawReq = (method, route, headers = {}, body = '') => new Promise((resolve, reject) => {
+    const req = netMod.request({ host: '127.0.0.1', port, method, path: route, headers }, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body: data }));
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+  // DNS rebinding Host rejection
+  assert.equal((await rawReq('GET', '/health', { host: 'evil.example:' + port })).status, 403);
+  // Unauthenticated /bars GET & POST rejected
+  assert.equal((await rawReq('GET', '/bars?key=b3:test')).status, 403);
+  assert.equal((await rawReq('POST', '/bars', { 'content-type': 'application/json' }, '{}')).status, 403);
+  // Authenticated bad schema rejected with 400
+  const bad = JSON.stringify({ key: 'b3:XAUUSD:15', bars: [{ time: 'bad', open: 1, high: 1, low: 1, close: 1 }] });
+  assert.equal((await rawReq('POST', '/bars', { 'content-type': 'application/json', 'x-w2-key': 'fixture-key' }, bad)).status, 400);
+  // Authenticated valid bar round-trip succeeds
+  const valid = JSON.stringify({ key: 'b3:XAUUSD:15', bars: [{ time: Date.now(), open: 3600, high: 3605, low: 3598, close: 3602, volume: 1 }] });
+  assert.equal((await rawReq('POST', '/bars', { 'content-type': 'application/json', 'x-w2-key': 'fixture-key' }, valid)).status, 200);
+  const got = await rawReq('GET', '/bars?key=b3:XAUUSD:15', { 'x-w2-key': 'fixture-key' });
+  assert.equal(got.status, 200);
+  assert.equal(JSON.parse(got.body).ok, true);
+  // Health exposes tier
+  const health = await (await fetch(url + '/health')).json();
+  assert.ok(['lite', 'normal', 'ultra'].includes(health.tier));
+});

@@ -869,7 +869,11 @@
       btn.dataset.ncFavTool = type;
       btn.title = typeof label === 'string' ? label : type;
       btn.setAttribute('aria-label', btn.title);
-      btn.innerHTML = (typeof meta?.icon === 'string' && meta.icon.includes('<svg')) ? meta.icon : (FALLBACK_ICONS[type] || FALLBACK_ICONS.trendline);
+      const rawIcon = typeof meta?.icon === 'string' ? meta.icon : '';
+      const safeIcon = rawIcon.includes('<svg') && !/<script|<foreignObject|javascript:|\son[a-z]+\s*=/i.test(rawIcon)
+        ? rawIcon
+        : (FALLBACK_ICONS[type] || FALLBACK_ICONS.trendline);
+      btn.innerHTML = safeIcon;
       btn.addEventListener('click', () => {
         cancelZoom?.();
         const activeCh = window.__ncActiveWorkspace?.active?.chart;

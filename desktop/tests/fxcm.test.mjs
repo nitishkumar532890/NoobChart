@@ -562,9 +562,10 @@ test('FXCM strips corrupted Saturday USOIL 45.98 spike bar and keeps polling liv
       }
       return {phase:'ready',bars:[]};
     }});
+  let lastTimer=null, lastDelay=0;
   vm.runInNewContext(readFileSync(new URL('../macos/fxcm-provider.js',import.meta.url),'utf8'),
     {window,Date:class extends Date{static now(){return now}},document:doc,
-     location:{pathname:'/chart'},setTimeout(cb,ms){timers.set(ms,cb);return ms},clearTimeout(id){timers.delete(id)}});
+     location:{pathname:'/chart'},setTimeout(cb,ms){timers.set(ms,cb);lastTimer=cb;lastDelay=ms;return ms},clearTimeout(id){timers.delete(id)}});
   await timers.get(100)();
   const got=await provider.getBars('USOIL','1',{});
   assert.deepEqual([...got.map(b=>b.time)],[fri,mon]); // Saturday 45.98 spike stripped!
@@ -582,15 +583,15 @@ test('FXCM strips corrupted Saturday USOIL 45.98 spike bar and keeps polling liv
   assert.equal(seen.at(-1).time,mon+60000);
   assert.equal(lastBarCall,barsBeforeRoll); // No blocking confirmRollover round-trip!
 
-  // Switch tab to hidden -> background tab MUST keep polling ticks!
+  // Switch tab to hidden -> background tab MUST keep polling ticks (jittered around 900ms)!
   doc.hidden=true;
   const pollsBeforeHidden=pollCalls;
   now+=5000;
-  const bgPoll=timers.get(10)||timers.get(120);
+  const bgPoll=lastTimer;
   assert.ok(bgPoll);
   await bgPoll();
   assert.equal(pollCalls,pollsBeforeHidden+1);
-  assert.ok(timers.has(900),'hidden subscribed tab schedules 900ms background poll');
+  assert.ok(lastDelay>=720&&lastDelay<=1080,'hidden subscribed tab schedules jittered ~900ms background poll');
 });
 
 test('FXCM rescues Altare burst n=0 drops, strips D/W 45.98 & flat 2016 stubs (NAS100 4338.9), and backfills stalled candles',async()=>{

@@ -5,7 +5,20 @@
     {id:'fxcm',label:'FXCM',source:'Altare Amsterdam',phase:'connecting'},
   ];
   function mountBackend(cfg){
-  const call=(op,p={})=>window.__ncNativeCall('fxcm',{op,...p},20000);
+  const tierCfg=()=>window.__ncDeviceTier?.config||null;
+  const inflightBars=new Map();
+  const rawCall=(op,p={})=>window.__ncNativeCall('fxcm',{op,...p},20000);
+  const call=(op,p={})=>{
+    if(op!=='bars')return rawCall(op,p);
+    const k=JSON.stringify([p.symbol||'',p.tf||'',p.to||'',p.from||'',p.limit||'',p.anchor||'']);
+    const hit=inflightBars.get(k);
+    if(hit)return hit;
+    const job=rawCall(op,p).finally(()=>inflightBars.delete(k));
+    inflightBars.set(k,job);
+    return job;
+  };
+  const jitter=ms=>{const v=Math.max(10,Math.round(ms));return Math.max(10,Math.round(v*(0.8+Math.random()*0.4)));};
+  const escapeXml=s=>String(s||'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   const catalog=new Map(), quotes=new Map(), subs=new Map(), heads=new Map(), delivered=new Map();
   const barMemo=new Map(), noDataMemo=new Map(), lastBarFallback=new Map(), liveReady=new Set(), keyEmitAt=new Map(), subscribedAt=new Map();
   const dailyRefs=new Map(), dailyInflight=new Set();
@@ -405,7 +418,7 @@
     avatar.dataset.fxcmOwner=cfg.id;
     // Self-backed inline SVG fallback (circle baked inside SVG so CSS resets can never strip the fill).
     avatar.style.cssText='width:18px;height:18px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;flex:none;background:transparent;padding:0;overflow:hidden;';
-    const short=ticker.replace(/(SPOT|USD|USDT|\.EXT|\.US)$/g,'').slice(0,2)||ticker.slice(0,2)||'FX';
+    const short=escapeXml(ticker.replace(/(SPOT|USD|USDT|\.EXT|\.US)$/g,'').slice(0,2)||ticker.slice(0,2)||'FX');
     const bg=/^(XAU|GOLD|PAXG)/.test(ticker)?'#f59e0b':/^(XAG|SILVER)/.test(ticker)?'#64748b':/^BTC/.test(ticker)?'#F7931A':/^ETH/.test(ticker)?'#627EEA':'#2563EB';
     avatar.innerHTML='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="18" height="18" style="display:block"><circle cx="12" cy="12" r="11" fill="'+bg+'"/><text x="12" y="15.5" text-anchor="middle" fill="#fff" font-family="system-ui,sans-serif" font-size="9" font-weight="700">'+short+'</text></svg>';
   }
@@ -545,9 +558,10 @@
   }
   function rememberMemo(key,rows,complete=false){
     if(!rows.length)return;
+    const cap=tierCfg()?.maxBarMemo??32;
     barMemo.delete(key);
     barMemo.set(key,{rows,at:Date.now(),complete:Boolean(complete)});
-    if(barMemo.size>24)barMemo.delete(barMemo.keys().next().value);
+    while(barMemo.size>cap)barMemo.delete(barMemo.keys().next().value);
   }
   function updateTail(key,bar){
     heads.set(key,bar);
@@ -791,10 +805,11 @@
     if(prefetchedKey===pk)return;
     prefetchedKey=pk;
     const priority=cfg.primary?['1','5','15','60','120','240','30','D','M','W','2','3']:['1','5','15','30','60','240','D','W','M'];
-    const order=priority.filter(x=>x!==activeTf&&!barMemo.has(symbol+':'+x+':0'));
+    const maxAdj=tierCfg()?.adjacentPrefetchMax??priority.length;
+    const order=priority.filter(x=>x!==activeTf&&!barMemo.has(symbol+':'+x+':0')).slice(0,maxAdj);
     warmKey=pk;warmQueue=order.map(tf=>({symbol,tf,key:pk}));
     clearTimeout(warmTimer);
-    if(warmQueue.length)warmTimer=setTimeout(pumpWarmQueue,cfg.primary?150:1200);
+    if(warmQueue.length)warmTimer=setTimeout(pumpWarmQueue,cfg.primary?(tierCfg()?.warmDelayMs??150):1200);
   }
   async function ensureCatalogReady(){
     await list();
@@ -1242,8 +1257,13 @@
       busy=false;
       const fresh=[...quotes.values()].some(q=>Date.now()-q.time<15000);
       const m1Edge=Date.now()%60000;
+      const tc=tierCfg();
+      const activePoll=tc?.tickPollMs??120;
+      const hiddenPoll=tc?.tickPollHiddenMs??900;
       const rapid=(m1Edge<4000||m1Edge>59000)&&[...subs.keys()].some(k=>k.endsWith(':1'));
-      schedule(document.hidden?(subs.size?900:5000):!subs.size?2200:failStreak===1?700:phase!=='ready'?3500:fresh?(rapid?10:120):2500);
+      const backoff=failStreak>0?Math.min(5000,700*2**(Math.min(failStreak,3)-1)):0;
+      const base=document.hidden?(subs.size?hiddenPoll:5000):!subs.size?2200:failStreak>0?backoff:phase!=='ready'?3500:fresh?(rapid?10:activePoll):2500;
+      schedule(base===10?10:jitter(base));
     }
   }
   for(const ev of ['noobchart:workspace-mounted','noobchart:tabs-changed','DOMContentLoaded','noobchart:watchlist-mount'])

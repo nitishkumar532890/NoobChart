@@ -29,7 +29,8 @@ final class LocalEngineSupervisor {
         env["NC_MAC_ENGINE_PORT"] = "\(port)"
         env["NC_W2_KEY"] = key
         env["NC_FXCM_DEMO"] = "1"
-        env["NC_VERSION"] = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.55"
+        env["NC_VERSION"] = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.56"
+        env["NC_DEVICE_TIER"] = ChartWindowController.computeDeviceTier()
         proc.environment = env
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
@@ -52,12 +53,70 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
     private let ownsMessageHandler: Bool
     private var downloadDestURL: URL?
 
-    private static let bridgeScript: String = """
+    static func deviceProfileDict() -> [String: Any] {
+        let info = ProcessInfo.processInfo
+        let ramGB = Double(info.physicalMemory) / (1024.0 * 1024.0 * 1024.0)
+        let cores = info.activeProcessorCount
+        let lowPower = info.isLowPowerModeEnabled
+        let thermal: String
+        switch info.thermalState {
+        case .nominal: thermal = "nominal"
+        case .fair: thermal = "fair"
+        case .serious: thermal = "serious"
+        case .critical: thermal = "critical"
+        @unknown default: thermal = "nominal"
+        }
+        #if arch(arm64)
+        let arch = "arm64"
+        #else
+        let arch = "x86_64"
+        #endif
+        let scale = Double(NSScreen.main?.backingScaleFactor ?? 2.0)
+        return [
+            "source": "native",
+            "ramGB": (ramGB * 10).rounded() / 10,
+            "cores": cores,
+            "arch": arch,
+            "lowPower": lowPower,
+            "thermal": thermal,
+            "backingScale": scale
+        ]
+    }
+
+    static func computeDeviceTier() -> String {
+        let p = deviceProfileDict()
+        let ramGB = (p["ramGB"] as? Double) ?? 0
+        let cores = (p["cores"] as? Int) ?? 0
+        let lowPower = (p["lowPower"] as? Bool) ?? false
+        let thermal = (p["thermal"] as? String) ?? "nominal"
+        let arch = (p["arch"] as? String) ?? "x86_64"
+        if lowPower || thermal == "serious" || thermal == "critical" || ramGB <= 6 || cores <= 4 {
+            return "lite"
+        }
+        if thermal == "fair" {
+            return "normal"
+        }
+        if ramGB >= 16 && (cores >= 10 || (arch == "arm64" && cores >= 8)) {
+            return "ultra"
+        }
+        return "normal"
+    }
+
+    static func deviceProfileJson() -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: deviceProfileDict()),
+              let str = String(data: data, encoding: .utf8) else { return "null" }
+        return str
+    }
+
+    private static var bridgeScript: String {
+        let profileJson = deviceProfileJson()
+        return """
     (function() {
       if (!["https://www.noobchart.com", "https://noobchart.com"].includes(location.origin)) return;
       if (window.__NC_DESKTOP__) return;
-      const version = "v.1.1.1.55";
+      const version = "v.1.1.1.56";
       window.__NC_DESKTOP__ = { platform: "macos", arch: "x86_64", version: version, nativeTabs: true };
+      window.__NC_DEVICE_PROFILE__ = \(profileJson);
       const pending = new Map();
       let seq = 1;
       window.__ncDesktopResolve = function(id, payload) {
@@ -111,8 +170,9 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
       });
     })();
     """
+    }
 
-    private static let runtimeScripts = ["sync-guard", "market-sessions", "symbol-icons", "fxcm-provider", "chart-runtime", "tv-replay", "tv-tools"].compactMap { name -> WKUserScript? in
+    private static let runtimeScripts = ["device-tier", "sync-guard", "market-sessions", "symbol-icons", "fxcm-provider", "chart-runtime", "tv-replay", "tv-tools"].compactMap { name -> WKUserScript? in
         guard let url = Bundle.main.url(forResource: name, withExtension: "js"),
               let js = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -179,7 +239,7 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
         wv.allowsMagnification = false
         wv.wantsLayer = true
         wv.layer?.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-        wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) NoobChartDesktop/1.1.1.55 Safari/605.1.15"
+        wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) NoobChartDesktop/1.1.1.56 Safari/605.1.15"
         self.webView = wv
 
         let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
@@ -265,7 +325,9 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
                 URLQueryItem(name: "limit", value: "\(limit)")
             ]
             guard let reqUrl = comps.url else { resolveJs(reqId, json: "null"); return }
-            URLSession.shared.dataTask(with: reqUrl) { [weak self] data, _, _ in
+            var req = URLRequest(url: reqUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+            req.setValue(LocalEngineSupervisor.shared.key, forHTTPHeaderField: "X-W2-Key")
+            URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
                 if let data = data, let text = String(data: data, encoding: .utf8) {
                     self?.resolveJs(reqId, json: text)
                 } else {
@@ -273,11 +335,13 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
                 }
             }.resume()
         } else if action == "putBars", let json = payload["json"] as? String {
-            guard let reqUrl = URL(string: "http://127.0.0.1:\(port)/bars"),
+            guard json.utf8.count <= 4 * 1024 * 1024,
+                  let reqUrl = URL(string: "http://127.0.0.1:\(port)/bars"),
                   let data = json.data(using: .utf8) else { return }
             var req = URLRequest(url: reqUrl)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(LocalEngineSupervisor.shared.key, forHTTPHeaderField: "X-W2-Key")
             req.httpBody = data
             URLSession.shared.dataTask(with: req).resume()
         } else if action == "newWindow" {
@@ -608,6 +672,20 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
         }
     }
 
+    private func isAllowedWebViewUrl(_ url: URL) -> Bool {
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme == "about" || scheme == "blob" || scheme == "data" { return true }
+        guard scheme == "https" else { return false }
+        let host = (url.host ?? "").lowercased()
+        return host == "www.noobchart.com" || host == "noobchart.com" ||
+               host == "accounts.google.com" || host.hasSuffix(".supabase.co")
+    }
+
+    func pushDeviceProfile() {
+        let json = ChartWindowController.deviceProfileJson()
+        webView.evaluateJavaScript("window.__ncDeviceTier?.applyNativeProfile?.(\(json));", completionHandler: nil)
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         if navigationAction.navigationType == .reload, navigationAction.targetFrame?.isMainFrame == true,
            let url = navigationAction.request.url, ["www.noobchart.com","noobchart.com"].contains(url.host ?? ""),
@@ -628,6 +706,14 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
             decisionHandler(.cancel)
             return
         }
+        if let url = navigationAction.request.url, navigationAction.targetFrame?.isMainFrame == true, !isAllowedWebViewUrl(url) {
+            let s = (url.scheme ?? "").lowercased()
+            if s == "https" || s == "http" {
+                NSWorkspace.shared.open(url)
+            }
+            decisionHandler(.cancel)
+            return
+        }
         decisionHandler(.allow)
     }
 
@@ -636,6 +722,13 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
             let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let nextParam = comps?.queryItems?.first(where: { $0.name == "next" })?.value
             startExternalLogin(nextPath: nextParam)
+            return nil
+        }
+        if let url = navigationAction.request.url, !isAllowedWebViewUrl(url) {
+            let s = (url.scheme ?? "").lowercased()
+            if s == "https" || s == "http" {
+                NSWorkspace.shared.open(url)
+            }
             return nil
         }
         if navigationAction.targetFrame == nil {
@@ -693,7 +786,11 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-        let dest = downloads?.appendingPathComponent(suggestedFilename)
+        let rawBase = URL(fileURLWithPath: suggestedFilename).lastPathComponent
+            .replacingOccurrences(of: "\\", with: "_")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        let safeName = rawBase.isEmpty ? "noobchart-download" : rawBase
+        let dest = downloads?.appendingPathComponent(safeName)
         self.downloadDestURL = dest
         completionHandler(dest)
     }
@@ -760,6 +857,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             for wc in self.controllers {
                 wc.pollAuthHandoffOnce()
             }
+        }
+        NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            for wc in self.controllers { wc.pushDeviceProfile() }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSNotification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            for wc in self.controllers { wc.pushDeviceProfile() }
         }
         openChartTab(inNewWindow: true)
         NSApp.activate(ignoringOtherApps: true)
@@ -836,7 +949,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 existing.showWindow(nil)
                 win.makeKeyAndOrderFront(nil)
             } else {
-                openChartTab(inNewWindow: true)
+                NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            for wc in self.controllers { wc.pushDeviceProfile() }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSNotification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            for wc in self.controllers { wc.pushDeviceProfile() }
+        }
+        openChartTab(inNewWindow: true)
             }
         } else if let win = controllers.first(where: { $0.window?.isVisible == true })?.window ?? controllers.first?.window {
             ensureWindowVisibleOnScreen(win)
@@ -896,7 +1025,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func showAbout(_ sender: Any?) {
-        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.50"
+        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "v.1.1.1.56"
         let alert = NSAlert()
         alert.messageText = "NoobChart Worker 2 (Intel x86_64)"
         alert.informativeText = "Version \(ver)\nHybrid Native macOS WebKit/Metal + Instant Local Shell + SSD Bar Cache Engine."

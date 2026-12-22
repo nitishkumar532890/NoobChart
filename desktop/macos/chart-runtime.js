@@ -9,6 +9,7 @@
   const tabViews = new Map();
   const owner = {};
   const activeTab = () => window.__ncChartBridge?.getTabsState?.()?.activeTabId;
+  const tierCfg = () => window.__ncDeviceTier?.config || null;
   function rememberTab(ws) {
     const id = activeTab();
     if (!id || ws.destroyed) return;
@@ -35,7 +36,7 @@
         sizes.set(ticker, (sizes.get(ticker) || 0) + bars.length);
       }
       const keep = new Set();
-      let remaining = 12000;
+      let remaining = tierCfg()?.maxRetainBars ?? 12000;
       for (const tab of [...tabViews.values()].reverse()) {
         for (const { ticker } of tab.values()) {
           const count = sizes.get(ticker);
@@ -305,12 +306,13 @@
     const notify = o.notifySessionsBars.bind(o);
     const startLive = o.startLive.bind(o);
     const stopLive = o.stopLive.bind(o);
-    let frame = 0, timer = 0, hiddenAt = document.hidden ? Date.now() : 0;
+    let frame = 0, timer = 0, throttleTimer = 0, hiddenAt = document.hidden ? Date.now() : 0;
     // Keep the orchestrator and price alerts on every tick. Only combine
     // repeated indicator recalculations for the same forming candle.
     let dirty = false;
     const flush = () => {
       frame = 0;
+      throttleTimer = 0;
       if (!dirty || document.hidden) return;
       dirty = false;
       notify();
@@ -321,7 +323,13 @@
         return notify(reason);
       }
       dirty = true;
-      if (!frame && !document.hidden) frame = requestAnimationFrame(flush);
+      if (document.hidden) return;
+      const waitMs = tierCfg()?.indicatorFlushMs || 0;
+      if (waitMs > 0) {
+        if (!throttleTimer && !frame) throttleTimer = setTimeout(flush, waitMs);
+      } else if (!frame) {
+        frame = requestAnimationFrame(flush);
+      }
     };
     function onVisibility() {
       clearTimeout(timer);
@@ -329,7 +337,9 @@
         r.__ncFlingCtrl?.stop?.();
         hiddenAt = Date.now();
         cancelAnimationFrame(frame);
+        clearTimeout(throttleTimer);
         frame = 0;
+        throttleTimer = 0;
         return;
       }
       const away = Date.now() - hiddenAt;
@@ -360,7 +370,9 @@
     o.stopLive = (...args) => {
       cancelAnimationFrame(frame);
       clearTimeout(timer);
+      clearTimeout(throttleTimer);
       frame = 0;
+      throttleTimer = 0;
       dirty = false;
       return stopLive(...args);
     };
@@ -598,8 +610,17 @@
     if (!el?.addEventListener) return;
     // Resizing seven backing stores during a wheel event reset pixel rounding,
     // font metrics and the apparent candle width. Only the viewport moves.
-    gestures.set(el, () => { r.__ncInteractionUntil = performance.now() + 300; });
-    const nativeDpr = () => Math.max(1, Math.min(window.devicePixelRatio || 1, 2.0));
+    let lastGestureAt = 0;
+    gestures.set(el, () => {
+      const now = performance.now();
+      if (lastGestureAt > 0 && now - lastGestureAt < 250) {
+        window.__ncDeviceTier?.recordFrameMs?.(now - lastGestureAt);
+      }
+      lastGestureAt = now;
+      r.__ncInteractionUntil = now + 300;
+    });
+    const maxCap = () => tierCfg()?.maxDpr ?? 2.0;
+    const nativeDpr = () => Math.max(1, Math.min(window.devicePixelRatio || 1, maxCap()));
     if (r.coords && Math.abs((r.coords.dpr || 1) - nativeDpr()) > 0.05 && typeof r.syncSize === 'function') {
       r.syncSize();
     }
@@ -607,6 +628,11 @@
       const mql = window.matchMedia?.(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
       mql?.addEventListener?.('change', () => r.syncSize?.());
     } catch {}
+    window.__ncDeviceTier?.subscribe?.(() => {
+      if (r.coords && Math.abs((r.coords.dpr || 1) - nativeDpr()) > 0.05 && typeof r.syncSize === 'function') {
+        r.syncSize();
+      }
+    });
   }
   const isAltare=chart=>/^FXCM:/i.test(chart.market?.symbol||'');
   function neutralPaper(chart,r,color=r.theme?.background){
@@ -857,8 +883,9 @@
   function installSmoothMotion(chart, r) {
     // Match direct input mode. Never intercept subsequent renderer settings.
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    const allowScrollAnim = !reduced && (tierCfg()?.smoothMotion !== false);
     for (const key of ['animZoom', 'animPan', 'animAutoscale', 'animLiveBar']) r[key]?.set?.(0);
-    r.animScroll?.set?.(reduced ? 0 : 120);
+    r.animScroll?.set?.(allowScrollAnim ? 120 : 0);
   }
 
   // A closed historical page is not proof that the intervening live range is
