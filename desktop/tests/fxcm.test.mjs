@@ -379,7 +379,7 @@ test('FXCM keeps live candles ticking after 1m→5m→1m CachingDataFeed from-ta
 
 test('continuous FXCM M1 publishes on first bid while history is pending and corrects both candles',async()=>{
  const next=Date.UTC(2026,11,21,11,45), prev={time:next-60000,open:2,high:3,low:2,close:3,volume:9};
- let now=next-300,seq=0,provider,finish;
+ let now=next-300,seq=0,provider,finish,poll;
  const timers=new Map(), seen=[];
  const o={live:true,canHeal:()=>true,rawBars:[prev],setBarSeries(bars){this.rawBars=bars}};
  const chart={market:{symbol:'FXCM:XAUUSD',timeframe:'1'},orchestrator:o};
@@ -393,7 +393,7 @@ test('continuous FXCM M1 publishes on first bid while history is pending and cor
   }});
  vm.runInNewContext(readFileSync(new URL('../macos/fxcm-provider.js',import.meta.url),'utf8'),
  {window,Date:class extends Date{static now(){return now}},document:Object.assign(new EventTarget(),{hidden:false}),
-  location:{pathname:'/chart'},setTimeout(cb,ms){timers.set(ms,cb);return ms},clearTimeout(id){timers.delete(id)}});
+  location:{pathname:'/chart'},setTimeout(cb,ms){timers.set(ms,cb);if(cb.name==='poll')poll=cb;return ms},clearTimeout(id){timers.delete(id)}});
  await timers.get(100)();
  await provider.getBars('XAUUSD','1',{});
  provider.subscribe('XAUUSD','1',b=>{
@@ -401,11 +401,11 @@ test('continuous FXCM M1 publishes on first bid while history is pending and cor
    if(o.rawBars.at(-1).time===b.time)o.rawBars[o.rawBars.length-1]=b;else o.rawBars.push(b);
  });
  await timers.get(0)();
- now=next+20;await timers.get(10)();
+ now=next+20;await poll();
  assert.equal(seen.length,2);
  assert.equal(seen[1].time,next);assert.equal(seen[1].open,3);assert.equal(seen[1].close,4);
  const confirmation=timers.get(50)();
- now+=100;await timers.get(10)();
+ now+=100;await poll();
  assert.equal(seen.at(-1).close,5);
  finish({bars:[{...prev,close:3.4,high:3.4},{time:next,open:3.5,low:3.5,high:4,close:4,volume:2}]});
  await confirmation;
@@ -540,7 +540,7 @@ test('FXCM strips corrupted Saturday USOIL 45.98 spike bar and keeps polling liv
   const fri=Date.UTC(2026,11,18,19,35);
   const satSpike=Date.UTC(2026,11,19,22,0); // Exact corrupted USOIL bar from Altare Demo
   const mon=Date.UTC(2026,11,21,10,0);
-  let now=mon+60000+7000, seq=0, provider, pollCalls=0, lastBarCall=0;
+  let now=mon+60000+7000, seq=0, provider, poll, pollCalls=0, lastBarCall=0;
   const timers=new Map(), seen=[];
   const chart={market:{symbol:'FXCM:USOIL',timeframe:'1'},orchestrator:{live:true,canHeal:()=>true,rawBars:[],setBarSeries(b){this.rawBars=b}}};
   const doc=Object.assign(new EventTarget(),{hidden:false});
@@ -550,10 +550,13 @@ test('FXCM strips corrupted Saturday USOIL 45.98 spike bar and keeps polling liv
       if(p.op==='symbols')return {phase:'ready',symbols:[{ticker:'USOIL',name:'USOIL',digits:3}]};
       if(p.op==='bars'){
         lastBarCall++;
+        // The real Friday and Monday bars are official PriceHistoryAPI bars (volume > 0); only the
+        // corrupted Saturday spike has volume 0. A volume-0 closed bar would be re-requested by the
+        // settle queue, which is not what this test counts.
         return {phase:'ready',bars:[
-          {time:fri,open:81.185,high:81.231,low:81.169,close:81.21,volume:0},
+          {time:fri,open:81.185,high:81.231,low:81.169,close:81.21,volume:14},
           {time:satSpike,open:45.98,high:81.85,low:45.98,close:81.85,volume:0},
-          {time:mon,open:81.21,high:81.30,low:81.18,close:81.25,volume:0},
+          {time:mon,open:81.21,high:81.30,low:81.18,close:81.25,volume:9},
         ]};
       }
       if(p.op==='ticks'){
@@ -565,7 +568,7 @@ test('FXCM strips corrupted Saturday USOIL 45.98 spike bar and keeps polling liv
   let lastTimer=null, lastDelay=0;
   vm.runInNewContext(readFileSync(new URL('../macos/fxcm-provider.js',import.meta.url),'utf8'),
     {window,Date:class extends Date{static now(){return now}},document:doc,
-     location:{pathname:'/chart'},setTimeout(cb,ms){timers.set(ms,cb);lastTimer=cb;lastDelay=ms;return ms},clearTimeout(id){timers.delete(id)}});
+     location:{pathname:'/chart'},setTimeout(cb,ms){timers.set(ms,cb);if(cb.name==='poll')poll=cb;lastTimer=cb;lastDelay=ms;return ms},clearTimeout(id){timers.delete(id)}});
   await timers.get(100)();
   const got=await provider.getBars('USOIL','1',{});
   assert.deepEqual([...got.map(b=>b.time)],[fri,mon]); // Saturday 45.98 spike stripped!
@@ -578,7 +581,7 @@ test('FXCM strips corrupted Saturday USOIL 45.98 spike bar and keeps polling liv
   await timers.get(0)();
   const barsBeforeRoll=lastBarCall;
   now=mon+60000+7000;
-  await timers.get(10)();
+  await poll();
   assert.ok(seen.length>=2);
   assert.equal(seen.at(-1).time,mon+60000);
   assert.equal(lastBarCall,barsBeforeRoll); // No blocking confirmRollover round-trip!

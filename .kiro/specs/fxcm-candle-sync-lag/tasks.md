@@ -1,0 +1,246 @@
+# Implementation Plan
+
+## Overview
+
+Fix FXCM candle data sync and chart lag in four layers: the Azure FXCM server (`azure-fxcm/`), the Mac engine (`desktop/fxcm/`, `desktop/fxcm-feed.mjs`), the WebView FXCM provider (`desktop/macos/fxcm-provider.js`) and the device tier (`desktop/macos/device-tier.js`). The order follows the bugfix workflow: exploration tests that fail on the unfixed code, preservation tests that pass on it, the fix with one property test per design property, then regression, deployment and live verification. Any command that changes the Azure VM or replaces `/Applications/NoobChart.app` waits for the user's approval.
+
+## Tasks
+
+- [x] 1. Set up test tooling
+  - [x] 1.1 Add fast-check and the server staging helper
+    - Run `npm i -D fast-check` (latest 4.x); confirm only `package.json` and `package-lock.json` change
+    - Create `desktop/tests/helpers/stage-server.mjs`: copy `azure-fxcm/candle-db.mjs`, `azure-fxcm/repair-candles.mjs` (when present) and `desktop/fxcm/{canonical-bars,calendar-history,altare-months}.mjs` into a temp directory, import from there, remove the directory after the test
+    - Use `':memory:'` databases for `candle-db`; never import `azure-fxcm/server.mjs`
+    - _Requirements: 3.13_
+  - [x] 1.2 Add a reusable vm harness for the FXCM provider
+    - Create `desktop/tests/helpers/fxcm-harness.mjs`: loads `desktop/macos/fxcm-provider.js` with controllable `Date.now`, `performance.now`, a mocked `__ncNativeCall`, and fake chart cells (orchestrator with `rawBars`, `setBarSeries`, `notifySessionsBars`, `healGap` spies; renderer with `__ncInteractionUntil`)
+    - Capture the poll callback explicitly (the timer scheduled by `schedule()`), separate from other timers
+    - Never read the real `azure.key` and never open a network connection
+    - _Requirements: 3.12, 3.13_
+
+- [x] 2. Write bug exploration tests (must fail on the unfixed code)
+  - [x] 2.1 Write server exploration tests E1 and E2
+    - In `desktop/tests/fxcm-sync-exploration.test.mjs`, using the staging helper
+    - E1: hydrate a 4H XAUUSD series with official bars at 10:00 and 14:00 UTC (winter), send a tick at 16:30 UTC, assert the forming bar time is 14:00 (no 16:00 bar)
+    - E2: hydrate 1m, roll a provisional bar from ticks, then `putBars` an official revision of the previous close; assert `getBars` returns the provisional open equal to the revised close
+    - Run and confirm both fail; record the failing values
+    - _Requirements: 1.1, 1.2, 2.1, 2.2_
+  - [x] 2.2 Write Mac engine exploration tests E3, E7 and E12
+    - E3: `aggregateBarsIntoTf(lower1h, '240')` over a winter Tuesday; assert no 16:00 UTC bucket and buckets at 22, 02, 06, 10, 14, 18 UTC
+    - E7: `historyReader` with a mocked `remote` returning a live page whose second-to-last closed row has volume 0; assert a later historical read does not return that row
+    - E12: `recentCharts(page, now, true, null, null, localTicks)` with a healthy `localTicks` snapshot; assert the mocked `page` is not called for `op: 'ticks'`
+    - Run and confirm all three fail
+    - _Requirements: 1.3, 1.7, 1.12, 2.3, 2.7, 2.12_
+  - [x] 2.3 Write client exploration tests E4, E5, E6, E8, E10 and E11
+    - E4: delayed history tail plus a fresh bid; assert the observed bar opens at `prev.close`
+    - E5: 5m rollover where the `limit: '3'` response corrects the closed bar; assert `rawBars[-2]` is corrected through `setBarSeries(…, { preserveView: true })` and `healGap` is not called
+    - E6: reconcile with a provisional server bar 0.3% away from `cur.open` and an official closed bar; assert the open equals the official previous close
+    - E8: stale heal success with 900 loaded bars; assert older bars are kept and `preserveView` is true
+    - E10: poll at 59.7 s into the minute with a 1m subscription; assert the next poll delay is not 10 ms
+    - E11: 1m correction while `__ncInteractionUntil` is in the future; assert no synchronous `setBarSeries` or `notifySessionsBars('history')`
+    - Run and confirm all fail
+    - _Requirements: 1.4, 1.5, 1.6, 1.8, 1.10, 1.11, 2.4, 2.5, 2.6, 2.8, 2.10, 2.11_
+  - [x] 2.4 Write device tier exploration test E9
+    - 16 GB, 12-core x86_64 native profile with `lowPower: true`; assert `config.maxDpr === 2`, `config.smoothMotion === true` and `config.tickPollMs` equals the hardware tier value
+    - Run and confirm it fails (today `maxDpr === 1.5`)
+    - _Requirements: 1.9, 2.9_
+
+- [x] 3. Write preservation tests (must pass on the unfixed code)
+  - [x] 3.1 Write bucket and forming-bar preservation properties
+    - In `desktop/tests/fxcm-sync-preserve.test.mjs` with fast-check, `numRuns: 200`
+    - Bucket times for tfs `1, 2, 3, 5, 15, 30, 60, D, W, M` equal a legacy reference copy of today's `bucketTimeForTf`
+    - Forming bars on tfs `1, 5, 15, 30, 60` stay monotonic for generated increasing ticks (high = max, low = min, close = last bid, volume never decreases)
+    - _Requirements: 3.2, 3.3, 3.4_
+  - [x] 3.2 Write official-row and equity preservation properties
+    - Generated official rows (volume > 0) stored through `putBars` come back from `getBars` with identical OHLCV
+    - Equity symbols (`.US`, `.EXT`, `.DE` and the other suffixes) come back unchanged, including volume-0 rows
+    - _Requirements: 3.1, 3.8_
+  - [x] 3.3 Write device tier preservation checks
+    - Lite hardware profiles (≤ 6 GB RAM, ≤ 4 cores, canvas probe > 28 ms) keep the lite foreground values
+    - Nominal normal and ultra profiles keep today's config values
+    - _Requirements: 3.11_
+  - [x] 3.4 Run the baseline
+    - Run `node --test desktop/tests/*.test.mjs`; confirm the 108 existing tests and the new preservation tests pass and only the exploration tests fail
+    - _Requirements: 3.13_
+
+- [x] 4. Checkpoint: exploration tests fail and preservation tests pass
+  - Confirm the failure messages match the defects in bugfix.md; ask the user if anything is unclear before changing code
+
+- [x] 5. Fix the shared bar helpers in `desktop/fxcm/canonical-bars.mjs`
+  - [x] 5.1 Implement the bucket, provisional and settled-prefix helpers
+    - Add `fxcmBucketTime(ms, tf)` (D/W/M moved unchanged from `candle-db.bucketTimeForTf`; 120/240 on the NY grid; other intraday `Math.floor(ms / step) * step`)
+    - Add `isProvisionalBar(b, symbol)`, `isContiguousBar(prev, next, tf)` and `settledPrefix(rows, tf, symbol)`
+    - _Requirements: 2.1, 2.3, 2.7, 3.2, 3.3, 3.8_
+  - [x] 5.2 Make aggregation, healing and canonicalization grid-aware
+    - `aggregateBarsIntoTf` uses `fxcmBucketTime` and drops leading buckets that start before `lower[0].time`
+    - `healStaleLiveTail` uses the new aggregation on both the cliff and the merge path
+    - `canonicalizeBars` drops volume-0 rows on tf 120/240 whose time is off the NY grid
+    - _Requirements: 2.1, 2.3, 3.5_
+  - [x] 5.3 Write property test for the FXCM bucket grid
+    - **Property 1: FXCM bucket grid**
+    - **Validates: Requirements 2.1, 2.3, 3.2, 3.3**
+    - In `desktop/tests/fxcm-sync-fix.test.mjs`; timestamps 2015–2030, winter and summer hour sets checked for 2H and 4H
+  - [x] 5.4 Write property test for heal aggregation
+    - **Property 4: Heal aggregation uses the FXCM grid and full periods**
+    - **Validates: Requirements 2.3**
+  - [x] 5.5 Write property test for the settled prefix
+    - **Property 7: Only the settled prefix is stored**
+    - **Validates: Requirements 2.7, 3.8**
+
+- [x] 6. Fix the Azure candle store and API server
+  - [x] 6.1 Update `azure-fxcm/candle-db.mjs`
+    - `bucketTimeForTf` delegates to `fxcmBucketTime` and stays exported
+    - Add and export `reanchorProvisional(rows, tf, symbol)`; call it in `getBars` after the forming merge and before the monthly dedupe
+    - Add `isFormingCurrent(symbol, tf, now)`, `hasUnsettledClosed(rows, tf, now)` and the pure `liveServeMode(input)` decision table from the design
+    - _Requirements: 2.1, 2.2, 2.13, 3.1, 3.4, 3.8_
+  - [x] 6.2 Update `azure-fxcm/server.mjs`
+    - `loadBars` uses `liveServeMode`; `swr` answers from SQLite and refreshes in the background with `bgRefreshSet`, `pendingQueue.length < 8` and a 2 s minimum interval per series
+    - Write `: ping\n\n` to SSE clients every 15 s (unref'd, cleared on shutdown)
+    - Keep the URL format, auth, rate limits and response shape unchanged
+    - _Requirements: 2.12, 2.13, 3.9, 3.12_
+  - [x] 6.3 Create `azure-fxcm/repair-candles.mjs`
+    - Dry run by default: print counts per symbol and tf of volume-0 rows on tf 120/240 that are off the NY grid; print no secrets
+    - `--apply`: `VACUUM INTO` a timestamped backup, verify the backup opens with the same row count, delete the counted rows in one transaction, print the deleted count
+    - _Requirements: 2.1, 3.1, 3.12_
+  - [x] 6.4 Write property test for server forming bars
+    - **Property 2: Server forming bars stay on grid and monotonic**
+    - **Validates: Requirements 2.1, 3.4**
+  - [x] 6.5 Write property test for provisional re-anchoring
+    - **Property 3: Provisional rows are re-anchored, official rows are untouched**
+    - **Validates: Requirements 2.2, 3.1, 3.8**
+  - [x] 6.6 Write example tests for the serve policy and the repair script
+    - `liveServeMode` decision table, including `to > 0` unchanged and the forming-current case after 180 s
+    - Repair script on a temp database: dry run deletes nothing; `--apply` creates a backup with the original row count and deletes only off-grid volume-0 120/240 rows
+    - _Requirements: 2.13, 3.1_
+
+- [x] 7. Fix the Mac engine history and add the tick stream
+  - [x] 7.1 Store only settled history
+    - `desktop/fxcm/history-reader.mjs`: use `settledPrefix` for `ranges.put` and `store.save` on live responses; historical responses unchanged
+    - `desktop/fxcm/history-store.mjs`: bump `history-v32-` to `history-v33-` and `history-v35-` to `history-v36-`
+    - _Requirements: 2.7, 3.8_
+  - [x] 7.2 Create `desktop/fxcm/tick-stream.mjs`
+    - `createSseParser()`, `createTickBuffer({ ringMax: 240, ringKeep: 180, maxAgeMs: 60000 })` and `createTickStream({ url, key, fetchImpl, now, onTick })` as specified in the design (health rules, `connectSeq` continuity, reconnect backoff 1–30 s, server-restart reset)
+    - `status()` exposes connection state and counters only, never the key
+    - _Requirements: 2.12, 3.9, 3.12_
+  - [x] 7.3 Wire the stream into `desktop/fxcm-feed.mjs` and the app bundle
+    - Start the stream only when `hasFeed()` is true and the endpoint path ends with `/api/fxcm/market`
+    - Add the optional `localTicks` argument to `recentCharts` and try it before `page(p)` for `op: 'ticks'`, still updating `fresh`
+    - Seed buffer quotes from HTTPS `ticks` responses; update `lastQuotes` from stream ticks; stop the stream in `close()`; add stream telemetry to `status()`
+    - Add `tick-stream` to the `desktop/fxcm/*.mjs` copy list in `desktop/build-mac-app.sh`
+    - _Requirements: 2.12, 3.9, 3.12_
+  - [x] 7.4 Write property test for SSE parsing
+    - **Property 10: SSE parsing round trip**
+    - **Validates: Requirements 2.12**
+    - In `desktop/tests/fxcm-tick-stream.test.mjs`
+  - [x] 7.5 Write property test for local tick snapshots
+    - **Property 11: Local tick snapshots match the server**
+    - **Validates: Requirements 2.12, 3.9**
+    - Reference model copied from the `ticks` op in `azure-fxcm/server.mjs`
+  - [x] 7.6 Write example tests for stream fallback and credentials
+    - Silent stream for 6 s, disconnect, missing quote and `since < connectSeq - 1` each fall back to HTTPS with the same response shape
+    - Static checks: the key is read only in `fxcm-feed.mjs`, `status()` and local answers contain no key, the WebView code never references the stream URL
+    - _Requirements: 2.12, 3.9, 3.12_
+
+- [x] 8. Checkpoint: server and engine tests pass
+  - Run `node --test desktop/tests/*.test.mjs`; E1, E2, E3, E7 and E12 now pass, Properties 1, 2, 3, 4, 7, 10 and 11 pass, preservation and existing tests pass
+
+- [x] 9. Fix the WebView FXCM provider in `desktop/macos/fxcm-provider.js`
+  - [x] 9.1 Add the pure helpers
+    - `startLiveBar`, `chooseLiveOpen`, `reconcileLiveBar`, `patchClosedBars`, `mergeHealedSeries`, defined at the top of the IIFE and exposed read-only as `window.__ncFxcmPure`
+    - _Requirements: 2.4, 2.5, 2.6, 2.8_
+  - [x] 9.2 Use the helpers for live bar creation and reconcile
+    - `observedBar` and the custom-bucket branch in `push` use `startLiveBar`
+    - `reconcile` and `reconcileCustom` use `reconcileLiveBar` with `bars.at(-2)` as `closedPrev`; remove the 0.5% and 30% open rules, keep the 30% close-spike retry
+    - `aggregateCustomBars` marks buckets with a provisional base bar as `unsettled: true`
+    - _Requirements: 2.4, 2.6, 3.4, 3.8_
+  - [x] 9.3 Replace `refreshClosed` with the patch applier
+    - `applyOfficial(symbol, tf, officialBars)` updates `heads`, `barMemo`, matching Vela cache store series and matching chart cells through `patchClosedBars` and `setBarSeries(…, { preserveView: true })`
+    - Queue patches while the interaction window is active and flush them on idle or on the next poll
+    - Coalesce one deferred `notifySessionsBars('history')` per orchestrator via `window.requestIdleCallback` (1 s timeout) or the next poll
+    - Skip replay, switching-market and healing states; subscribers still receive the corrected closed bar
+    - _Requirements: 2.5, 2.11, 3.6, 3.10_
+  - [x] 9.4 Add the settle queue to the poll loop
+    - Queue provisional or unsettled closed bars among the last 8 displayed bars after live loads, rollovers, reconciles and bar fallbacks; due at 3 s, 9 s and 25 s after their bucket closed
+    - Run at most one due request per poll (native or custom base tf as in the design) and pass official results to `applyOfficial`
+    - Drop entries when settled, after three tries or on unsubscribe; skip during replay
+    - _Requirements: 2.7, 3.6, 3.8_
+  - [x] 9.5 Merge stale-heal results into the loaded series
+    - Use `mergeHealedSeries`; when disconnected, fetch older bars from `needOlderFrom` (limit `min(1200, loaded − fresh)`) before committing
+    - Commit through the applier's interaction rule with `preserveView: true`
+    - _Requirements: 2.8, 3.10_
+  - [x] 9.6 Remove the minute-edge polling burst
+    - Delete `rapid` and the 10 ms branch in `poll()`; keep the rest of the schedule
+    - Update existing tests that wait on the 10 ms timer to use the captured poll callback, keeping their OHLC assertions
+    - Keep source lines that other tests match with regular expressions, or update a regex only where its line legitimately changes
+    - _Requirements: 2.10, 3.13_
+  - [x] 9.7 Write property test for live open selection
+    - **Property 5: Live open selection**
+    - **Validates: Requirements 2.4, 2.6**
+  - [x] 9.8 Write property test for closed-bar patches
+    - **Property 6: Closed-bar patches are applied in place**
+    - **Validates: Requirements 2.5, 3.1, 3.4**
+  - [x] 9.9 Write property test for the stale-heal merge
+    - **Property 8: Stale-heal merge keeps history**
+    - **Validates: Requirements 2.8**
+  - [x] 9.10 Write example tests for cadence, gestures, settling and replay
+    - Poll delays at 0.5 s, 30 s and 59.7 s into the minute stay within the tier cadence jitter bounds
+    - Two corrections inside the interaction window cause no `setBarSeries`; after it ends, one `setBarSeries` with `preserveView: true` and one deferred history notify
+    - Settle queue re-requests a provisional 1m bar at 3 s, patches it when the next response is official, stops after three tries, and does nothing during replay
+    - _Requirements: 2.7, 2.10, 2.11, 3.6_
+
+- [x] 10. Fix the device tier in `desktop/macos/device-tier.js`
+  - [x] 10.1 Split hardware and pressure tiers
+    - `hardwareTier` from RAM, cores and the canvas probe; `pressureTier` also from Low Power Mode, thermal state and the watchdog, never above `hardwareTier`
+    - `config` = background keys from `pressureTier` plus foreground keys (`maxDpr`, `tickPollMs`, `smoothMotion`, `indicatorFlushMs`) from `hardwareTier`, frozen and cached per tier pair
+    - `tier` and `dataset.ncTier` keep reporting the pressure tier; add a `hardwareTier` getter; listeners still fire on change
+    - _Requirements: 2.9, 3.11_
+  - [x] 10.2 Write property test for tier configs
+    - **Property 9: Pressure never lowers foreground quality**
+    - **Validates: Requirements 2.9, 3.11**
+
+- [x] 11. Checkpoint: full local regression
+  - Run `node --test desktop/tests/*.test.mjs`: all exploration tests (E1–E12) pass, Properties 1–11 pass, preservation tests pass, and the existing tests pass
+  - Confirm `git diff --quiet chart/scroll-physics.js` and that `nc_w2_global_drawings_v1`, `nc_w2_drawing_tombstones_v1` and `w2-drawing-upload-at` are unchanged
+  - Ask the user before starting the Azure deployment
+  - _Requirements: 3.7, 3.13_
+
+- [x] 12. Deploy the Azure server fix (user approval before each change on the VM)
+  - [x] 12.1 Inspect the VM read-only
+    - Over SSH with `~/.ssh/id_ed25519_noobchart`: service unit name, install directory, DB path, Node version; never print environment variables or key files
+    - _Requirements: 3.12_
+  - [x] 12.2 Back up, upload and restart
+    - Copy the deployed `server.mjs`, `candle-db.mjs`, `canonical-bars.mjs`, `calendar-history.mjs` and `altare-months.mjs` to a timestamped backup directory on the VM
+    - Upload the new files and `repair-candles.mjs`, restart the service, check `/healthz` phase `ready`
+    - _Requirements: 2.1, 2.2, 2.12, 2.13_
+  - [x] 12.3 Back up and repair the candle database
+    - Run `repair-candles.mjs` as a dry run and show the counts to the user
+    - After approval, run with `--apply` (creates the `VACUUM INTO` backup first) and report the deleted count and backup path
+    - _Requirements: 2.1, 3.1_
+  - [x] 12.4 Verify the live API
+    - Read-only scan of 1m–4H and D for XAUUSD, EURUSD, USOIL, NAS100, GBPUSD and BTCUSD: no off-grid 120/240 rows, no volume-0 closed rows older than 30 s, opens equal previous close except official gaps
+    - Confirm the SSE stream sends ticks and `: ping` lines; document the rollback steps if anything fails
+    - _Requirements: 2.1, 2.2, 2.12, 2.13, 3.1_
+
+- [x] 13. Rebuild and verify the Mac app
+  - [x]* 13.1 Bump the version to v.1.1.1.67
+    - `VERSION`, the version string in the Swift bridge script and the `mac-engine.mjs` fallback
+    - _Requirements: 3.13_
+  - [x] 13.2 Build and install the app
+    - Run `bash desktop/build-mac-app.sh`; after user confirmation install with `ditto` to `/Applications/NoobChart.app`, then `xattr -cr` and `codesign --force --deep --sign -`
+    - _Requirements: 3.13_
+  - [x] 13.3 Verify the running app
+    - `/health` and `/fxcm-status`: stream connected, local tick answers increasing, no key in the output
+    - With Low Power Mode on: DPR 2, smooth scroll on, 4H XAUUSD unchanged after reload, no stutter at the 1m candle close while panning
+    - _Requirements: 2.1, 2.5, 2.9, 2.11, 2.12, 3.10_
+
+- [x] 14. Final checkpoint
+  - All tests pass, the server and app are verified, and the user has reviewed the results
+
+## Notes
+
+- Bugfix tasks run in order; there is no dependency graph.
+- Tasks 2.x must fail before tasks 5–10 and pass after them. Tasks 3.x must pass both before and after.
+- Property tests use fast-check with `numRuns: 200` and map one-to-one to design Properties 1–11.
+- Tests never read the real `azure.key`, never print secrets and never open network connections.
+- Do not edit `chart/scroll-physics.js`, `chart/*` modules, `build.mjs`, `NoobChartApp.swift`, `fxcm_ingestor.cpp`, auth code, Supabase schemas or the drawing and cloud-sync storage keys. `npm run build` is not needed because nothing under `chart/` or `workspace-cloud.mjs` changes.
+- Do not deploy to Vercel and do not touch `noobchart-my` (172.197.220.58).

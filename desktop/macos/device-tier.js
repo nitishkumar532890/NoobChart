@@ -2,6 +2,9 @@
 // Runs silently at document_start with ZERO user picker UI.
 // Keeps every chart feature available on every device while scaling heavy
 // background work, cache budgets, polling cadence, and DPR caps smoothly.
+// Hardware tier (RAM, cores, canvas probe) sets foreground quality: maxDpr,
+// tickPollMs, smoothMotion, indicatorFlushMs. Pressure tier (also Low Power
+// Mode, thermal state, slow-frame watchdog) sets only the background budgets.
 (() => {
   'use strict';
   if (typeof window === 'undefined' || window.__ncDeviceTier) return;
@@ -86,7 +89,9 @@
     const thermal = String(p.thermal || 'nominal').toLowerCase();
     const isAppleSilicon = arch === 'arm64' || arch === 'aarch64';
 
-    // Thermal throttling or Low Power Mode always steps down silently to protect responsiveness.
+    // Pressure classification. Low Power Mode and thermal throttling step the pressure tier down,
+    // which lowers background budgets only (see effectiveConfig); foreground quality follows the
+    // hardware tier.
     if (lowPower || thermal === 'serious' || thermal === 'critical') {
       return 'lite';
     }
@@ -104,6 +109,35 @@
       return 'ultra';
     }
     return 'normal';
+  }
+
+  // Hardware tier: RAM, cores and the canvas probe only. Low Power Mode and thermal state are
+  // pressure inputs and never change it.
+  function classifyHardware(profile, benchMs = null) {
+    const p = profile && typeof profile === 'object' ? profile : {};
+    return classify({ ...p, lowPower: false, thermal: 'nominal' }, benchMs);
+  }
+
+  const tierIdx = t => TIER_ORDER.indexOf(t);
+  const minTier = (a, b) => (tierIdx(a) <= tierIdx(b) ? a : b);
+
+  // Foreground keys follow the hardware tier; every other key follows the pressure tier.
+  const FOREGROUND_KEYS = Object.freeze(['maxDpr', 'tickPollMs', 'smoothMotion', 'indicatorFlushMs']);
+  const configCache = new Map();
+  function effectiveConfig(hwTier, pressureTier) {
+    const key = `${hwTier}:${pressureTier}`;
+    let cfg = configCache.get(key);
+    if (!cfg) {
+      if (hwTier === pressureTier) {
+        cfg = TIER_CONFIGS[hwTier];
+      } else {
+        const fg = {};
+        for (const k of FOREGROUND_KEYS) fg[k] = TIER_CONFIGS[hwTier][k];
+        cfg = Object.freeze({ ...TIER_CONFIGS[pressureTier], ...fg });
+      }
+      configCache.set(key, cfg);
+    }
+    return cfg;
   }
 
   function gatherInitialProfile() {
@@ -136,7 +170,10 @@
 
   const listeners = new Set();
   let profile = gatherInitialProfile();
-  let tier = classify(profile, profile.benchMs);
+  // hwTier: hardware only. tier: pressure tier (also Low Power Mode, thermal state and the
+  // frame watchdog), never above hwTier. `tier` and dataset.ncTier report the pressure tier.
+  let hwTier = classifyHardware(profile, profile.benchMs);
+  let tier = minTier(classify(profile, profile.benchMs), hwTier);
   let lastChangeAt = 0;
 
   // Lightweight rolling active-frame P95 watchdog (zero idle CPU cost).
@@ -151,11 +188,14 @@
     } catch {}
   }
 
-  function setTier(nextTier, reason) {
-    if (!TIER_CONFIGS[nextTier] || nextTier === tier) return false;
-    tier = nextTier;
+  function setTiers(nextHwTier, nextTier, reason) {
+    if (!TIER_CONFIGS[nextHwTier] || !TIER_CONFIGS[nextTier]) return false;
+    const nextPressure = minTier(nextTier, nextHwTier);
+    if (nextHwTier === hwTier && nextPressure === tier) return false;
+    hwTier = nextHwTier;
+    tier = nextPressure;
     lastChangeAt = Date.now();
-    applyDomAttr(nextTier);
+    applyDomAttr(tier);
     const snap = getSnapshot();
     for (const fn of listeners) {
       try { fn(snap, reason); } catch {}
@@ -178,12 +218,14 @@
       backingScale: Number(next.backingScale) || profile.backingScale || 1,
       benchMs: profile.benchMs,
     };
-    const nextTier = classify(profile, profile.benchMs);
-    const curIdx = TIER_ORDER.indexOf(tier);
-    const nextIdx = TIER_ORDER.indexOf(nextTier);
-    // Step down immediately on thermal/battery pressure; wait 30s cooldown before stepping back up.
-    if (nextIdx < curIdx || Date.now() - lastChangeAt > 30_000) {
-      setTier(nextTier, 'native-profile');
+    const nextHwTier = classifyHardware(profile, profile.benchMs);
+    const nextTier = minTier(classify(profile, profile.benchMs), nextHwTier);
+    // Step the pressure tier down immediately on thermal/battery pressure; wait 30s cooldown
+    // before stepping back up. A reading after the cooldown also clears a watchdog step-down.
+    if (tierIdx(nextTier) < tierIdx(tier) || Date.now() - lastChangeAt > 30_000) {
+      setTiers(nextHwTier, nextTier, 'native-profile');
+    } else {
+      setTiers(nextHwTier, tier, 'native-profile');
     }
     return tier;
   }
@@ -199,9 +241,10 @@
       slowWindows += 1;
       if (slowWindows >= 2) {
         slowWindows = 0;
-        const curIdx = TIER_ORDER.indexOf(tier);
+        // Slow frames lower the pressure tier only; the hardware tier keeps foreground quality.
+        const curIdx = tierIdx(tier);
         if (curIdx > 0 && Date.now() - lastChangeAt > 15_000) {
-          setTier(TIER_ORDER[curIdx - 1], 'frame-budget');
+          setTiers(hwTier, TIER_ORDER[curIdx - 1], 'frame-budget');
         }
       }
     } else {
@@ -210,7 +253,7 @@
   }
 
   function getSnapshot() {
-    return { tier, profile: { ...profile }, config: TIER_CONFIGS[tier] };
+    return { tier, hardwareTier: hwTier, profile: { ...profile }, config: effectiveConfig(hwTier, tier) };
   }
 
   applyDomAttr(tier);
@@ -220,8 +263,9 @@
 
   window.__ncDeviceTier = {
     get tier() { return tier; },
+    get hardwareTier() { return hwTier; },
     get profile() { return { ...profile }; },
-    get config() { return TIER_CONFIGS[tier]; },
+    get config() { return effectiveConfig(hwTier, tier); },
     classify,
     configs: TIER_CONFIGS,
     applyNativeProfile,

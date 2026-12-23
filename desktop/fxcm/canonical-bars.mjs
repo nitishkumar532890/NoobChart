@@ -177,6 +177,86 @@ export function nyTradingWeekStartMs(weekIdx) {
   return nyTradingDayStartUtcMs(weekIdx * 7 + 3);
 }
 
+// Memoized trading-day start for the 2H/4H grid. nyTradingDayStartUtcMs formats two dates per call,
+// and the server buckets every tick and every stored 2H/4H row through fxcmBucketTime.
+const nyDayStartCache = new Map();
+function cachedNyTradingDayStartMs(dayIdx) {
+  let start = nyDayStartCache.get(dayIdx);
+  if (start === undefined) {
+    start = nyTradingDayStartUtcMs(dayIdx);
+    if (nyDayStartCache.size > 512) nyDayStartCache.delete(nyDayStartCache.keys().next().value);
+    nyDayStartCache.set(dayIdx, start);
+  }
+  return start;
+}
+
+// Start time of the FXCM candle that contains `ms`. Shared by the Azure server (candle-db) and the
+// Mac engine so live, healed and stored candles get the same timestamps as FXCM PriceHistoryAPI.
+//   D, W, M:   New York 17:00 session calendar (moved unchanged from candle-db bucketTimeForTf).
+//   120, 240:  New York 17:00 session grid: the trading-day start plus whole steps. 4H buckets
+//              start at 22, 02, 06, 10, 14, 18 UTC in winter and 21, 01, 05, 09, 13, 17 UTC in
+//              summer; 2H uses the same anchor. On the two weekend trading days that contain a US
+//              DST change, the last bucket is cut short at the next trading-day start, so every
+//              bucket start maps to itself.
+//   1–60:      UTC grid, Math.floor(ms / step) * step (unchanged). Numeric custom minute
+//              timeframes use the same UTC grid. Unknown timeframes return `ms`, as candle-db did.
+export function fxcmBucketTime(ms, tf) {
+  const tfStr = String(tf ?? '');
+  if (tfStr === 'D') return nyTradingDayStartMs(nyTradingDayIndex(ms));
+  if (tfStr === 'W') return nyTradingWeekStartMs(nyTradingWeekIndex(ms));
+  if (tfStr === 'M') {
+    const idx = nyTradingMonthIndex(ms);
+    const y = Math.floor(idx / 12);
+    const m = idx % 12;
+    const prevLast = new Date(Date.UTC(y, m, 0));
+    return nyTradingDayStartMs(Math.floor(prevLast.getTime() / 86_400_000) + 1);
+  }
+  const mins = Object.hasOwn(TF_MINUTES, tfStr) ? TF_MINUTES[tfStr] : Number(tfStr);
+  if (!Number.isFinite(mins) || !(mins > 0)) return ms;
+  const step = mins * 60_000;
+  if ((tfStr === '120' || tfStr === '240') && Number.isFinite(ms)) {
+    const dayStart = cachedNyTradingDayStartMs(nyTradingDayIndex(ms));
+    return dayStart + Math.floor((ms - dayStart) / step) * step;
+  }
+  return Math.floor(ms / step) * step;
+}
+
+// Official FXCM PriceHistoryAPI bars always carry volume > 0. Bars built from live ticks (the
+// server's forming bars and the client's live bars) carry volume 0 until FXCM confirms them.
+// Equity CFDs are never provisional, so they keep today's handling (Requirement 3.8).
+export function isProvisionalBar(b, symbol = '') {
+  return !isEquitySymbol(symbol) && Number(b?.volume || 0) === 0;
+}
+
+// Whether `next` directly follows `prev` on `tf`, with the rule candle-db.onTick uses to roll a
+// forming bar: intraday within two steps, D and W always, M on the next trading month. `next`
+// must be strictly later than `prev`.
+export function isContiguousBar(prev, next, tf) {
+  if (!Number.isFinite(prev?.time) || !Number.isFinite(next?.time) || next.time <= prev.time) return false;
+  const tfStr = String(tf ?? '');
+  if (tfStr === 'D' || tfStr === 'W') return true;
+  if (tfStr === 'M') return nyTradingMonthIndex(next.time) === nyTradingMonthIndex(prev.time) + 1;
+  return next.time - prev.time <= 2 * tfStepMs(tfStr);
+}
+
+// The part of an open-ended (live) response that may be stored as confirmed history: every row
+// before the first provisional row, never the last (forming) row. `end` is the cursor just before
+// the first row left out (historyRanges page semantics). Equity symbols keep today's
+// rows.slice(0, -1). `tf` is accepted so callers pass the same arguments as the other helpers;
+// provisional status depends only on volume and symbol.
+export function settledPrefix(rows, tf, symbol = '') {
+  const list = Array.isArray(rows) ? rows : [];
+  if (!list.length) return { rows: [], end: 0 };
+  let n = list.length - 1;
+  for (let i = 0; i < n; i++) {
+    if (isProvisionalBar(list[i], symbol)) {
+      n = i;
+      break;
+    }
+  }
+  return { rows: list.slice(0, n), end: list[n].time - 1 };
+}
+
 function isGlobalFxHolidayDay(dayIdx) {
   const dt = new Date(dayIdx * DAY_MS);
   const m = dt.getUTCMonth() + 1;
@@ -227,10 +307,15 @@ export function canonicalizeBars(rows, tf = '', symbol = '', { now = Date.now(),
   const tfStr = String(tf || '');
   const isIntraday = !['D', 'W', 'M'].includes(tfStr);
   const step = tfStepMs(tfStr);
+  // FXCM never produces 2H/4H bars off the New York 17:00 grid. A priced volume-0 (tick-built) row
+  // there, such as the server's old 4H 16:00 UTC forming bar, is dropped. Official rows, equity
+  // CFDs and rows without prices (which no filter here judges) are kept as they are.
+  const dropOffGrid = (tfStr === '120' || tfStr === '240') && !isEquitySymbol(symbol);
   const byTime = new Map();
   for (const row of rows) {
     if (!row || !Number.isFinite(row.time)) continue;
     if (Number.isFinite(row.open) && Number.isFinite(row.close)) {
+      if (dropOffGrid && isProvisionalBar(row, symbol) && fxcmBucketTime(row.time, tfStr) !== row.time) continue;
       const ocMax = Math.max(row.open, row.close);
       const ocMin = Math.min(row.open, row.close);
       const high = Number.isFinite(row.high) ? Math.max(row.high, ocMax) : ocMax;
@@ -323,14 +408,60 @@ export function hasMissingTradingGap(prevMs, nextMs, tf, symbol = '') {
   return missed > Math.max(step * 6, 30 * 60_000);
 }
 
+// Start of the FXCM bucket after the one starting at `start` on a New York session timeframe
+// (120, 240, D, W, M). 2H/4H buckets never cross a trading-day start (see fxcmBucketTime).
+function nextNyBucketStart(start, tfStr) {
+  if (tfStr === 'W') return cachedNyTradingDayStartMs((nyTradingWeekIndex(start) + 1) * 7 + 3);
+  if (tfStr === 'M') {
+    const idx = nyTradingMonthIndex(start) + 1;
+    return cachedNyTradingDayStartMs(Date.UTC(Math.floor(idx / 12), idx % 12, 1) / DAY_MS);
+  }
+  const nextDay = cachedNyTradingDayStartMs(nyTradingDayIndex(start) + 1);
+  return tfStr === 'D' ? nextDay : Math.min(start + tfStepMs(tfStr), nextDay);
+}
+
+// Bucket-start function for one aggregation pass, equal to fxcmBucketTime(ms, tf). On the New
+// York session timeframes it reuses the current bucket while rows stay inside it, so the
+// New York calendar lookup runs once per bucket instead of once per row. Timeframes
+// fxcmBucketTime does not know keep the legacy UTC floor on tfStepMs.
+function aggregationBucketKey(tf) {
+  const tfStr = String(tf ?? '');
+  if (!['120', '240', 'D', 'W', 'M'].includes(tfStr)) {
+    // UTC grid: the same Math.floor(ms / step) * step that fxcmBucketTime returns for 1m–1h and
+    // numeric custom minutes, and the legacy fallback for timeframes it does not know.
+    const step = tfStepMs(tf);
+    return (ms) => Math.floor(ms / step) * step;
+  }
+  let lo = NaN;
+  let hi = NaN;
+  return (ms) => {
+    if (ms >= lo && ms < hi) return lo;
+    const start = fxcmBucketTime(ms, tfStr);
+    const end = nextNyBucketStart(start, tfStr);
+    if (ms >= start && ms < end) {
+      lo = start;
+      hi = end;
+    } else {
+      lo = NaN;
+      hi = NaN;
+    }
+    return start;
+  };
+}
+
+// Folds lower-timeframe bars into FXCM buckets (fxcmBucketTime: 2H/4H on the New York 17:00 grid,
+// D/W/M on the session calendar, other intraday on the UTC grid): first open, max high, min low,
+// last close, summed volume. A leading bucket that starts before the first lower bar is dropped,
+// because the window covers its period only partially and its open would be wrong.
 export function aggregateBarsIntoTf(lowerBars, targetTf) {
   if (!Array.isArray(lowerBars) || !lowerBars.length) return [];
-  const step = tfStepMs(targetTf);
-  if (!(step > 0)) return [];
+  const keyOf = aggregationBucketKey(targetTf);
   const buckets = new Map();
+  let firstTime = Infinity;
   for (const b of lowerBars) {
     if (!b || !Number.isFinite(b.time) || !Number.isFinite(b.open) || !Number.isFinite(b.close)) continue;
-    const key = Math.floor(b.time / step) * step;
+    if (b.time < firstTime) firstTime = b.time;
+    const key = keyOf(b.time);
     const cur = buckets.get(key);
     if (!cur) {
       buckets.set(key, {
@@ -348,13 +479,17 @@ export function aggregateBarsIntoTf(lowerBars, targetTf) {
       cur.volume += Number(b.volume || 0);
     }
   }
-  return [...buckets.values()].sort((a, b) => a.time - b.time);
+  const out = [...buckets.values()].sort((a, b) => a.time - b.time);
+  let skip = 0;
+  while (skip < out.length && out[skip].time < firstTime) skip++;
+  return skip ? out.slice(skip) : out;
 }
 
 // Host-agnostic cascading self-heal: when FXCM serves a stale higher intraday series
 // (e.g. USOIL 30m/60m stuck at Dec 18 21:30 — even if 15m is transiently stale too),
 // walk LOWER_HEAL_CHAIN (e.g. 15m -> 5m -> 1m) and merge exact aggregated candles
-// BEFORE painting the first frame.
+// BEFORE painting the first frame. Both the cliff path and the merge path use
+// aggregateBarsIntoTf, so healed candles sit on the FXCM grid and start at a full period.
 export async function healStaleLiveTail(bars, tf, symbol, fetchLower, { now = Date.now(), limit = 300 } = {}) {
   const tfStr = String(tf || '');
   if (!isLiveTailStale(bars, tfStr, now, symbol) || typeof fetchLower !== 'function') {

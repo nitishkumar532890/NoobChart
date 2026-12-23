@@ -3,6 +3,7 @@ import {monthIndex} from './fxcm/altare-months.mjs';
 import {calendarHistory,monthlyPreview} from './fxcm/calendar-history.mjs';
 import {historyReader} from './fxcm/history-reader.mjs';
 import {historyStore} from './fxcm/history-store.mjs';
+import {createTickStream} from './fxcm/tick-stream.mjs';
 import {
   TF_MINUTES,
   tfStepMs,
@@ -37,11 +38,31 @@ function sanitizeAndSortBars(rows, tf = '', symbol = '') {
   return canonicalizeBars(rows, tf, symbol);
 }
 
+// The server's SSE tick route sits next to the market route on the same scheme, host and port.
+// Any other endpoint shape has no known stream, so it returns '' and the feed keeps HTTPS polling.
+const MARKET_PATH='/api/fxcm/market', STREAM_PATH='/api/fxcm/stream';
+export function streamEndpointFor(marketEndpoint){
+  try{
+    const u=new URL(String(marketEndpoint||''));
+    if(!u.pathname.endsWith(MARKET_PATH))return '';
+    u.pathname=u.pathname.slice(0,-MARKET_PATH.length)+STREAM_PATH;
+    u.search='';u.hash='';
+    return u.toString();
+  }catch{return ''}
+}
+
 // The WebView receives only quotes and bars. FXCM credentials stay strictly on the Azure VPS.
 export function createFeed(enabled=false) {
   let key='';
   if(enabled)try{key=readFileSync(keyPath,'utf8').trim()}catch{}
   const pending=new Map(), lastQuotes=new Map(), lastGoodLive=new Map();
+  // Same rule for HTTPS quotes and stream ticks: a valid bid that is not older than the held quote.
+  const rememberQuote=qt=>{
+    if(qt?.ticker&&Number.isFinite(qt.bid)&&qt.bid>0&&qt.time>=(lastQuotes.get(qt.ticker)?.time||0))lastQuotes.set(qt.ticker,qt);
+  };
+  // Tick stream (design.md §7): `tickMeta` is { phase, count } from the latest HTTPS `ticks`
+  // response. Until one arrives the stream answers nothing, so the first poll always uses HTTPS.
+  let tickStream=null, tickMeta=null;
   const rememberGoodLive=(symbol,tf,bars)=>{
     if(!Array.isArray(bars)||bars.length<20||isLiveTailStale(bars,tf,Date.now(),symbol))return;
     const k=symbol+'|'+tf;
@@ -88,9 +109,7 @@ export function createFeed(enabled=false) {
       if(Number.isFinite(data.seq))s.lastSeq=data.seq;
       const q=(data.quotes||[])[0];
       if(q?.time)s.lastQuoteAgeSec=Math.round((Date.now()-q.time)/1000);
-      for(const qt of data.quotes||[]){
-        if(qt?.ticker&&Number.isFinite(qt.bid)&&qt.bid>0&&qt.time>=(lastQuotes.get(qt.ticker)?.time||0))lastQuotes.set(qt.ticker,qt);
-      }
+      for(const qt of data.quotes||[])rememberQuote(qt);
     }else s.err++;
   }
   async function page(p,timeout=9500){
@@ -113,6 +132,10 @@ export function createFeed(enabled=false) {
           d.bars=canonicalizeBars(d.bars,p.tf,p.symbol,{refPrice:q?.bid||0});
           if(!d.bars.length&&origLen>0&&origLen<=2&&Number.isFinite(origFirst))d.droppedStubTime=origFirst;
         }
+        if(p.op==='ticks'&&tickStream){
+          tickMeta={phase:d?.phase,count:d?.count};
+          if(d?.phase==='ready')tickStream.seedQuotes(d.quotes,d.seq);
+        }
         note('fxcm',p.op,Date.now()-t0,d);
         return d;
       }catch{
@@ -125,9 +148,15 @@ export function createFeed(enabled=false) {
     return request;
   }
   const hasFeed=()=>enabled&&/^[a-f0-9]{64}$/.test(key);
+  // Only the engine opens the stream, with the same bearer key as the HTTPS feed.
+  const streamUrl=hasFeed()?streamEndpointFor(endpoint):'';
+  if(streamUrl){
+    try{tickStream=createTickStream({url:streamUrl,key,onTick:rememberQuote})}catch{tickStream=null}
+  }
+  const localTicks=tickStream?p=>hasFeed()?tickStream.answer(p,tickMeta):null:undefined;
   const store=historyStore(dirname(keyPath));
   const history=historyReader(calendarHistory(page,{store}),{store});
-  const charts=recentCharts(paired,Date.now,true,sym=>lastQuotes.get(sym)?.bid||0,(sym,tf,from,end,lim)=>history.readForward(sym,tf,from,end,lim));
+  const charts=recentCharts(paired,Date.now,true,sym=>lastQuotes.get(sym)?.bid||0,(sym,tf,from,end,lim)=>history.readForward(sym,tf,from,end,lim),localTicks);
   function paired(p,timeout){
     if(!hasFeed())return Promise.resolve({phase:enabled?'unpaired':'offline'});
     return history.page(p,timeout);
@@ -243,12 +272,14 @@ export function createFeed(enabled=false) {
       }
     })().catch(()=>{});
   }
-  return {query,status:()=>({backends:backends(),telemetry}),close(){key='';pending.clear();lastQuotes.clear();lastGoodLive.clear();fgQueue.length=0;bgQueue.length=0;history.close();charts.close()}};
+  return {query,status:()=>({backends:backends(),telemetry,...(tickStream?{stream:tickStream.status()}:{})}),close(){tickStream?.close();tickMeta=null;key='';pending.clear();lastQuotes.clear();lastGoodLive.clear();fgQueue.length=0;bgQueue.length=0;history.close();charts.close()}};
 }
 
 // Per-engine cache shared by app windows. No session keys or quotes on disk.
 // Current prices always come through the uncached tick channel.
-export function recentCharts(page,now=Date.now,altare=false,quotePrice=null,readForward=null){
+// `localTicks(p)` (optional, sync or async) answers `ticks` polls from the engine's stream buffer
+// in the same response format; null or an error falls back to page(p) over HTTPS.
+export function recentCharts(page,now=Date.now,altare=false,quotePrice=null,readForward=null,localTicks=null){
   const saved=new Map(),pending=new Map(),fresh=new Map(),emptyHist=new Map();
   let catalog,closed=false;
   const remember=(k,data)=>{
@@ -264,7 +295,12 @@ export function recentCharts(page,now=Date.now,altare=false,quotePrice=null,read
   async function query(p){
     if(closed)return {phase:'offline'};
     if(p.op==='ticks'){
-      const res=await page(p);
+      let res=null;
+      if(typeof localTicks==='function'){
+        try{res=await localTicks(p)}catch{res=null}
+        if(!res||typeof res!=='object')res=null;
+      }
+      res??=await page(p);
       for(const q of res.quotes||[]){
         if(now()-q.time<60000)fresh.set(q.ticker,now());
       }

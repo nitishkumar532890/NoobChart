@@ -1,5 +1,5 @@
 import {historyRanges} from './ranges.mjs';
-import {isLiveTailStale} from './canonical-bars.mjs';
+import {isLiveTailStale,settledPrefix} from './canonical-bars.mjs';
 
 // Fetch full-price snapshots on the live path. For scrolling, serve exact
 // countBack slices from the larger broker pages already downloaded.
@@ -52,21 +52,32 @@ export function historyReader(remote,{now=Date.now,store}={}){
     const rows=res.bars;
     if(to&&rows.at(-1).time>to)return res;
     const staleLive=!to&&isLiveTailStale(rows,p.tf,now(),p.symbol);
-    if(!staleLive)ranges.put(k,rows,historical?to:0);
+    // A live page can carry provisional (tick-built, volume 0) closed rows before the forming
+    // row. Store only the settled prefix as confirmed history, so a later read re-fetches those
+    // bars once FXCM confirms them. The caller still receives every row. Equity CFDs keep
+    // rows.slice(0,-1). Cursor pages are stored as before.
+    const settled=to?null:settledPrefix(rows,p.tf,p.symbol);
+    if(!staleLive){
+      // settled.end is an inclusive, non-zero cursor: ranges.put must not re-slice the prefix.
+      if(settled){if(settled.rows.length&&settled.end>0)ranges.put(k,settled.rows,settled.end)}
+      else ranges.put(k,rows,historical?to:0);
+    }
     if(!to&&!staleLive&&rows.length){
       latest.delete(k);
       latest.set(k,{bar:rows.at(-1),at:now()});
       if(latest.size>64)latest.delete(latest.keys().next().value);
     }
     if(!p.compact){
-      const end=historical?to:rows.at(-1).time-1;
+      const end=historical?to:settled?settled.end:rows.at(-1).time-1;
       const stash=ranges.read(k,end,5400);
       // Keep the newest confirmed window for instant chart restore. Never
       // refresh the expiry of old data by writing merged ranges back, and
       // never persist a truncated stale live tail (e.g. FXCM USOIL Dec 18 stub).
-      if(!to&&!small&&!staleLive&&rows.length>=100){
-        store?.save(k,{end,rows:rows.slice(0,-1),at:now()});
-        if(rows.length>2100)deepAt.set(k,now());
+      // The size limits count stored rows (settled prefix), so without provisional
+      // rows they equal the old rows.length>=100 and rows.length>2100 checks.
+      if(settled&&!small&&!staleLive&&settled.rows.length>=99){
+        store?.save(k,{end,rows:settled.rows,at:now()});
+        if(settled.rows.length>=2100)deepAt.set(k,now());
       }
       if(historical&&rows.length>=300)store?.save(k+'|back',{end,rows,at:now()});
       if(stash.length<(to?3000:2400))lookAhead(k,p,(stash[0]||rows[0]).time-1);

@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline';
 import { createServer } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
-import { createCandleDB } from './candle-db.mjs';
+import { bgRefreshAllowed, createCandleDB, hasUnsettledClosed, liveServeMode } from './candle-db.mjs';
 import { canonicalizeBars, isLiveTailStale } from './canonical-bars.mjs';
 import { calendarHistory } from './calendar-history.mjs';
 
@@ -44,6 +44,12 @@ let warmRunning = false;
 let lastPushAt = 0;
 let ingestorRestarts = 0;
 const bgRefreshSet = new Set();
+// "SYM|TF" -> when the last live PriceHistoryAPI refresh of the series started or finished.
+// Background refreshes wait BG_REFRESH_MIN_MS after it (bgRefreshAllowed).
+const liveRefreshAt = new Map();
+const BG_REFRESH_MIN_MS = 2_000;
+const BG_REFRESH_MAX_QUEUED = 8;
+const SSE_PING_MS = 15_000;
 
 const normKey = (s) => String(s || '').replaceAll('/', '').toUpperCase();
 
@@ -149,54 +155,82 @@ async function loadBars(ticker, tf, to = 0, depth = 300) {
   const updatedAt = db.getUpdatedAt(ticker, baseTf);
   const isCal = ['D', 'W', 'M'].includes(baseTf);
   const stepMs = (STEPS[baseTf] || 15) * 60_000;
-  const staleLive = !to && cached.length > 0 && isLiveTailStale(cached, baseTf, Date.now(), ticker);
-  const ageMs = Date.now() - updatedAt;
-  const ticksFlowing = lastPushAt > 0 && Date.now() - lastPushAt < 30_000;
-  const minLiveCount = Math.min(needBase, isCal ? 120 : 250);
-  const hasEnough = to > 0 ? cached.length >= Math.min(needBase, 250) : (cached.length >= minLiveCount && !staleLive);
-  const freshEnough = to > 0
-    ? hasEnough
-    : (hasEnough && ageMs < (isCal ? 90_000 : 12_000));
-  const swrEligible = !to && !freshEnough && hasEnough && ageMs < (isCal ? 600_000 : (ticksFlowing ? 180_000 : 45_000));
+  const now = Date.now();
+  const staleLive = !to && cached.length > 0 && isLiveTailStale(cached, baseTf, now, ticker);
+  const ageMs = now - updatedAt;
+  const ticksFlowing = lastPushAt > 0 && now - lastPushAt < 30_000;
+  // Serve policy (candle-db.liveServeMode): 'db' answers from SQLite, 'swr' answers from SQLite and
+  // refreshes from PriceHistoryAPI in the background, 'sync' refreshes first. A live series that
+  // ticks keep current is served at once at any age; a volume-0 closed row near the tail forces a
+  // refresh so the official FXCM bar replaces it. Historical reads keep the cached-count rule.
+  // Refreshes only run while the ingestor is ready, as before.
+  const mode = liveServeMode({
+    to,
+    tf: baseTf,
+    cachedCount: cached.length,
+    needBase,
+    staleTail: staleLive,
+    ageMs,
+    ticksFlowing,
+    formingCurrent: !to && db.isFormingCurrent(ticker, baseTf, now),
+    unsettledClosed: !to && hasUnsettledClosed(cached, baseTf, now, ticker),
+  });
 
   let baseRows = cached;
+  const rk = `${ticker}|${baseTf}`;
   const refreshRemote = async () => {
     const fetchStartAt = Date.now();
-    const reqDepth = Math.min(1200, Math.max(300, needBase));
-    const pages = Math.min(2, Math.max(1, Math.ceil(needBase / reqDepth)));
-    let cursor = to;
-    const fetched = [];
-    for (let i = 0; i < pages; i++) {
-      let chunk;
-      if (isCal && i === 0) {
-        const res = await calRemote({ op: 'bars', symbol: ticker, tf: baseTf, to: cursor, depth: reqDepth }, 14_500);
-        chunk = res?.bars || [];
-      } else {
-        chunk = await fetchRaw(ticker, baseTf, cursor, reqDepth);
+    if (!to) liveRefreshAt.set(rk, fetchStartAt);
+    try {
+      const reqDepth = Math.min(1200, Math.max(300, needBase));
+      const pages = Math.min(2, Math.max(1, Math.ceil(needBase / reqDepth)));
+      let cursor = to;
+      const fetched = [];
+      for (let i = 0; i < pages; i++) {
+        if (closing) return;
+        let chunk;
+        if (isCal && i === 0) {
+          const res = await calRemote({ op: 'bars', symbol: ticker, tf: baseTf, to: cursor, depth: reqDepth }, 14_500);
+          chunk = res?.bars || [];
+        } else {
+          chunk = await fetchRaw(ticker, baseTf, cursor, reqDepth);
+        }
+        // The DB is closed on shutdown: never touch it after closing.
+        if (closing) return;
+        if (!chunk.length) break;
+        fetched.unshift(...chunk);
+        if (chunk.length < Math.min(250, reqDepth - 50) || (!to && i === 0 && cached.length >= needBase - 5 && !staleLive)) break;
+        const nextCursor = chunk[0].time - 1;
+        if (cursor > 0 && nextCursor >= cursor) break;
+        cursor = nextCursor;
+        if (!to && db.getBars(ticker, baseTf, 0, needBase).length >= needBase) break;
       }
-      if (!chunk.length) break;
-      fetched.unshift(...chunk);
-      if (chunk.length < Math.min(250, reqDepth - 50) || (!to && i === 0 && cached.length >= needBase - 5 && !staleLive)) break;
-      const nextCursor = chunk[0].time - 1;
-      if (cursor > 0 && nextCursor >= cursor) break;
-      cursor = nextCursor;
-      if (!to && db.getBars(ticker, baseTf, 0, needBase).length >= needBase) break;
-    }
-    if (fetched.length) {
-      db.putBars(ticker, baseTf, fetched, {
-        refPrice: quotes.get(ticker)?.bid || 0,
-        touchMeta: !to,
-        fetchedAt: fetchStartAt,
-      });
+      if (fetched.length && !closing) {
+        db.putBars(ticker, baseTf, fetched, {
+          refPrice: quotes.get(ticker)?.bid || 0,
+          touchMeta: !to,
+          fetchedAt: fetchStartAt,
+        });
+      }
+    } finally {
+      if (!to) liveRefreshAt.set(rk, Date.now());
     }
   };
-  if (swrEligible && phase === 'ready') {
-    const rk = `${ticker}|${baseTf}`;
-    if (!bgRefreshSet.has(rk) && pendingQueue.length < 8) {
+  if (mode === 'swr') {
+    // Answer from SQLite now; refresh in the background, deduplicated per series, only while the
+    // ingestor queue is short and at most once per BG_REFRESH_MIN_MS per series.
+    if (!closing && phase === 'ready' && bgRefreshAllowed({
+      inflight: bgRefreshSet.has(rk),
+      queued: pendingQueue.length,
+      lastAt: liveRefreshAt.get(rk) || 0,
+      now,
+      minIntervalMs: BG_REFRESH_MIN_MS,
+      maxQueued: BG_REFRESH_MAX_QUEUED,
+    })) {
       bgRefreshSet.add(rk);
       void refreshRemote().catch(() => {}).finally(() => bgRefreshSet.delete(rk));
     }
-  } else if (!freshEnough && phase === 'ready') {
+  } else if (mode === 'sync' && phase === 'ready') {
     await refreshRemote();
     baseRows = db.getBars(ticker, baseTf, to, needBase);
   }
@@ -332,6 +366,19 @@ setInterval(() => {
   }
 }, 20_000).unref();
 
+// SSE keepalive: a comment line every 15 s lets the Mac engine tell a quiet market from a dead
+// stream. Clients whose socket is gone are dropped. The `tick` event format is unchanged.
+const ssePingTimer = setInterval(() => {
+  for (const res of sseClients) {
+    if (res.destroyed || res.writableEnded) {
+      sseClients.delete(res);
+      continue;
+    }
+    try { res.write(': ping\n\n'); } catch { sseClients.delete(res); }
+  }
+}, SSE_PING_MS);
+ssePingTimer.unref();
+
 const respCache = new Map();
 const rateBuckets = new Map();
 function allowIp(ip) {
@@ -465,6 +512,7 @@ const shutdown = () => {
   closing = true;
   clearTimeout(retryTimer);
   clearTimeout(warmTimer);
+  clearInterval(ssePingTimer);
   try { child?.stdin.end('quit\n'); } catch {}
   db.close();
   server.close(() => process.exit(0));

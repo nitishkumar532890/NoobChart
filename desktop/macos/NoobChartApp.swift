@@ -115,7 +115,7 @@ final class ChartWindowController: NSWindowController, WKNavigationDelegate, WKU
     (function() {
       if (!["https://www.noobchart.com", "https://noobchart.com"].includes(location.origin)) return;
       if (window.__NC_DESKTOP__) return;
-      const version = "v.1.1.1.66";
+      const version = "v.1.1.1.67";
       window.__NC_DESKTOP__ = { platform: "macos", arch: "x86_64", version: version, nativeTabs: true };
       window.__NC_DEVICE_PROFILE__ = \(profileJson);
       const pending = new Map();

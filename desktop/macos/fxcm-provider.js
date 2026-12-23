@@ -1,6 +1,111 @@
 (function(){
   if (!window.__NC_DESKTOP__ || !location.pathname.startsWith('/chart') || window.__w2fx) return;
   window.__w2fx=true;
+  // Pure bar helpers: no provider state, window, timers or DOM. Official bars come from PriceHistoryAPI
+  // (volume > 0); provisional bars are tick-built (volume 0). Equity CFDs are never provisional, so
+  // callers pass {equity:true} for them. `step` is the bar step in ms; a non-finite or non-positive
+  // step (D/W/M) means consecutive bars always connect.
+  const PURE_OHLC=['open','high','low','close'];
+  const pureOfficial=(b,equity)=>Boolean(b)&&(equity||Number(b.volume||0)>0);
+  const pureProvisional=(b,equity)=>Boolean(b)&&!equity&&Number(b.volume||0)===0;
+  const pureContiguous=(prevTime,nextTime,step)=>Number.isFinite(prevTime)&&Number.isFinite(nextTime)&&nextTime>prevTime&&
+    (!(Number.isFinite(step)&&step>0)||nextTime-prevTime<=2*step);
+  // OHLC within halfTick, the same volume and identical other fields.
+  function pureSameBar(a,b,halfTick){
+    for(const k of new Set([...Object.keys(a),...Object.keys(b)])){
+      if(PURE_OHLC.includes(k)){if(!(Math.abs(a[k]-b[k])<=halfTick))return false}
+      else if(k==='volume'){if(Number(a.volume||0)!==Number(b.volume||0))return false}
+      else if(a[k]!==b[k])return false;
+    }
+    return true;
+  }
+  function pureSorted(rows){
+    const byTime=new Map();
+    for(const b of Array.isArray(rows)?rows:[])if(Number.isFinite(b?.time))byTime.set(b.time,b);
+    return [...byTime.values()].sort((a,b)=>a.time-b.time);
+  }
+  // Client-built live bar: opens at the previous close and includes the bid (provisional, volume 0).
+  // Without a previous close it opens at the bid.
+  function startLiveBar(prev,bid,time){
+    if(!Number.isFinite(bid)||!Number.isFinite(time))return null;
+    const open=Number.isFinite(prev?.close)?prev.close:bid;
+    return {time,open,high:Math.max(open,bid),low:Math.min(open,bid),close:bid,volume:0};
+  }
+  // Open of the forming bar `cur` after a server read: the server bar's open only when it is official,
+  // else the official previous close when it connects to `cur`, else the open already shown.
+  function chooseLiveOpen(cur,latest,closedPrev,step,opts){
+    const equity=Boolean(opts?.equity);
+    if(pureOfficial(latest,equity)&&Number.isFinite(latest.open))return latest.open;
+    if(pureOfficial(closedPrev,equity)&&Number.isFinite(closedPrev.close)&&pureContiguous(closedPrev.time,cur?.time,step))return closedPrev.close;
+    return cur?.open;
+  }
+  // Forming bar merged with the server bar for the same time: open from chooseLiveOpen, the client
+  // close kept, high and low widened to the server extremes, the larger volume. When the open moves,
+  // an extreme that only the old open set falls back to the close.
+  function reconcileLiveBar(cur,latest,closedPrev,step,opts){
+    if(!cur)return latest?{...latest}:null;
+    const open=chooseLiveOpen(cur,latest,closedPrev,step,opts);
+    const moved=open!==cur.open;
+    const curHigh=moved&&cur.high===cur.open?cur.close:cur.high;
+    const curLow=moved&&cur.low===cur.open?cur.close:cur.low;
+    const highs=[open,cur.close,curHigh,latest?.high].filter(v=>Number.isFinite(v));
+    const lows=[open,cur.close,curLow,latest?.low].filter(v=>Number.isFinite(v));
+    return {...(latest||cur),time:cur.time,open,high:Math.max(...highs),low:Math.min(...lows),close:cur.close,
+      volume:Math.max(Number(cur.volume||0),Number(latest?.volume||0))};
+  }
+  // Writes official closed bars into a displayed series without changing its length or times.
+  // A patch whose time is missing or not older than the last bar is ignored, and so is a patch within
+  // half a tick of the shown bar. A provisional bar right after a patched bar (and not patched
+  // itself) opens at the patched close. Returns a new array; the input is never mutated.
+  function patchClosedBars(bars,patches,opts){
+    const list=Array.isArray(bars)?bars:[];
+    const out=list.slice();
+    if(out.length<2||!Array.isArray(patches)||!patches.length)return {bars:out,changed:false};
+    const halfTick=Number.isFinite(opts?.halfTick)&&opts.halfTick>0?opts.halfTick:0;
+    const equity=Boolean(opts?.equity);
+    const lastTime=out.at(-1)?.time;
+    const byTime=new Map();
+    for(const p of patches){
+      if(p&&Number.isFinite(p.time)&&p.time<lastTime&&PURE_OHLC.every(k=>Number.isFinite(p[k])))byTime.set(p.time,p);
+    }
+    let changed=false;
+    for(let i=0;i<out.length-1&&byTime.size;i++){
+      const p=byTime.get(list[i]?.time);
+      if(!p)continue;
+      if(!pureSameBar(list[i],p,halfTick)){out[i]={...p};changed=true}
+      const next=list[i+1];
+      if(byTime.has(next?.time)||!pureProvisional(next,equity))continue;
+      const anchor=out[i].close;
+      const moved={...next,open:anchor,high:Math.max(next.high,anchor),low:Math.min(next.low,anchor)};
+      if(!pureSameBar(next,moved,halfTick)){out[i+1]=moved;changed=true}
+    }
+    return {bars:out,changed};
+  }
+  // Joins a stale-heal window `fresh` to the loaded series. fresh bars win from fresh[0] on and
+  // define the head. gapFn(prevTime,nextTime) is true when trading time is missing between them
+  // (callers bind tf and symbol). Connected: the loaded bars older than fresh[0] are kept.
+  // Disconnected: only fresh is kept and needOlderFrom is the cursor to reload older history from.
+  function mergeHealedSeries(loaded,fresh,gapFn){
+    const rows=pureSorted(fresh);
+    if(!rows.length)return {bars:pureSorted(loaded),connected:true,needOlderFrom:null};
+    const first=rows[0].time;
+    const older=pureSorted(loaded).filter(b=>b.time<first);
+    const tail=older.at(-1);
+    const connected=!tail||!(typeof gapFn==='function'&&gapFn(tail.time,first));
+    return connected
+      ?{bars:older.concat(rows),connected:true,needOlderFrom:null}
+      :{bars:rows,connected:false,needOlderFrom:first-1};
+  }
+  // Read-only for tests and diagnostics. A second load of this script returns at the guard above;
+  // the own-property check also keeps a reset guard flag from throwing on the non-configurable slot.
+  if(!Object.prototype.hasOwnProperty.call(window,'__ncFxcmPure')){
+    try{
+      Object.defineProperty(window,'__ncFxcmPure',{
+        value:Object.freeze({startLiveBar,chooseLiveOpen,reconcileLiveBar,patchClosedBars,mergeHealedSeries}),
+        writable:false,configurable:false,enumerable:false,
+      });
+    }catch{}
+  }
   let sharedBackendState=[
     {id:'fxcm',label:'FXCM',source:'Azure Central India',phase:'connecting'},
   ];
@@ -156,18 +261,23 @@
     const raw=cleanBars(rawRows,spec?.baseTf,symbol);
     if(!raw.length||!spec)return [];
     if(spec.native)return raw;
+    // A bucket with a provisional (tick-built) base bar is unsettled until FXCM confirms every base
+    // bar. The flag is set only when true; equity CFDs are never provisional.
+    const equity=isEquityTicker(symbol);
     const buckets=new Map();
     for(const b of raw){
       const key=customBucketTime(b.time,spec,symbol);
-      const cur=buckets.get(key);
+      let cur=buckets.get(key);
       if(!cur){
-        buckets.set(key,{time:key,open:b.open,high:b.high,low:b.low,close:b.close,volume:Number(b.volume||0)});
+        cur={time:key,open:b.open,high:b.high,low:b.low,close:b.close,volume:Number(b.volume||0)};
+        buckets.set(key,cur);
       }else{
         cur.high=Math.max(cur.high,b.high);
         cur.low=Math.min(cur.low,b.low);
         cur.close=b.close;
         cur.volume+=Number(b.volume||0);
       }
+      if(pureProvisional(b,equity))cur.unsettled=true;
     }
     const out=[...buckets.values()].sort((a,b)=>a.time-b.time);
     if(dropLeftPartial&&out.length>1&&out[0].time<raw[0].time)out.shift();
@@ -356,10 +466,13 @@
     if(tries>=8)return;
     staleHealTries.set(key,tries+1);
     const delay=Math.min(6000,1500+tries*750);
+    // The timer key stays set until the heal ends, so ticks that still see the stale tail do not
+    // schedule a second heal (and a second series commit) while this one loads.
     const tid=setTimeout(async()=>{
-      staleHealTimers.delete(key);
-      if(!subs.has(key)||isAnyCellReplaying())return;
+      let retry=false;
       try{
+        if(!subs.has(key)||isAnyCellReplaying())return;
+        retry=true;
         const res=await call('bars',{symbol,tf,to:'0',limit:'300'});
         if(!subs.has(key))return;
         const fresh=cleanBars(res?.bars||[],tf,symbol);
@@ -368,23 +481,55 @@
         const healedOk=tail&&(cal?(!tail.partial&&currentPeriod(tail,tf,Date.now(),symbol)):(fresh.length>=20&&!hasMissingTradingGap(tail.time,Date.now(),tf,symbol)));
         if(healedOk){
           staleHealTries.delete(key);
-          rememberMemo(symbol+':'+tf+':0',fresh,false);
-          updateTail(key,tail);
-          liveReady.add(key);
-          for(const {chart} of workspace?.cells?.()||[]){
-            const o=chart?.orchestrator;
-            if(chart?.market?.symbol!==cfg.prefix+symbol||tfName(chart.market.timeframe)!==tf||chart.replay?.state?.active||!o?.setBarSeries)continue;
-            o.setBarSeries(fresh,{preserveView:false});
-            o.notifySessionsBars?.('history');
-          }
+          const done=await commitHeal(symbol,tf,fresh);
+          retry=false;
+          if(!done)return;
           const active=subs.get(key);
           if(active)for(const fn of active)try{fn({...tail})}catch{}
-          return;
         }
-      }catch{}
-      if(subs.has(key))scheduleStaleHeal(symbol,tf);
+      }catch{}finally{
+        if(staleHealTimers.get(key)===tid)staleHealTimers.delete(key);
+      }
+      if(retry&&subs.has(key))scheduleStaleHeal(symbol,tf);
     },delay);
     staleHealTimers.set(key,tid);
+  }
+  // Joins a successful stale-heal window `fresh` to the live memo, the Vela cache store and every
+  // live chart of symbol/tf. A series whose last bar before fresh[0] connects keeps its older bars
+  // (mergeHealedSeries). For a chart that does not connect, up to min(1200, loaded - fresh) older
+  // bars are first reloaded backward from needOlderFrom, and that chart joins older + fresh (older
+  // loaded bars stay only when they connect to the reloaded bars); a failed or empty reload leaves
+  // fresh alone. Charts commit through the patch applier: preserveView: true, one setBarSeries,
+  // the history refresh deferred, queued during a gesture or a Vela gap heal. Returns false when the
+  // last subscriber left during the reload.
+  async function commitHeal(symbol,tf,fresh){
+    const key=symbol+':'+tf,gap=(a,b)=>hasMissingTradingGap(a,b,tf,symbol);
+    const targets=()=>(workspace?.cells?.()||[]).map(c=>[c?.chart,patchTarget(c?.chart,symbol,tf,true)]).filter(([,o])=>o);
+    let need=0,olderFrom=null;
+    for(const [,o] of targets()){
+      const m=mergeHealedSeries(o.rawBars,fresh,gap);
+      if(m.connected)continue;
+      olderFrom=m.needOlderFrom;
+      need=Math.max(need,Math.min(1200,Math.max(0,o.rawBars.length-fresh.length)));
+    }
+    let reloaded=fresh;
+    if(need>0&&Number.isFinite(olderFrom)){
+      try{
+        const older=(await fetchBarSlice(symbol,tf,{to:olderFrom},need)).filter(b=>b.time<fresh[0].time);
+        if(older.length)reloaded=older.concat(fresh);
+      }catch{}
+      if(!subs.has(key))return false;
+    }
+    const windowFor=rows=>mergeHealedSeries(rows,fresh,gap).connected?fresh:reloaded;
+    const memo=barMemo.get(key+':0');
+    rememberMemo(key+':0',memo?.rows?.length?healedBars(memo.rows,windowFor(memo.rows),symbol,tf):fresh,false);
+    updateTail(key,fresh.at(-1));
+    liveReady.add(key);
+    healStoreSeries(symbol,tf,windowFor);
+    for(const [chart,o] of targets())stageSeries(o,chart,symbol,tf,null,windowFor(o.rawBars));
+    if(patchQueue.size)requestDeferredFlush();
+    queueSettle(symbol,tf,settleSeries(symbol,tf,fresh));
+    return true;
   }
   function cleanBars(rows,tf='',symbol=''){
     if(!Array.isArray(rows)||!rows.length)return [];
@@ -669,29 +814,313 @@
   }
   // Refresh the broker open and extrema after the first tick, including after sleep.
   const refreshing=new Set();
-  function refreshClosed(symbol,tf,closed){
-    if(!closed)return;
-    for(const {chart} of workspace?.cells?.()||[]){
-      const o=chart?.orchestrator;
-      if(chart?.market?.symbol!==cfg.prefix+symbol||tfName(chart.market.timeframe)!==tf||
-          chart.replay?.state?.active||!o?.live||o.healing||o.switchingMarket||!o.canHeal?.())continue;
-      const shown=o.rawBars?.at(-2);
-      const tick=Math.pow(10,-(catalog.get(symbol)?.digits??5));
-      if(shown?.time!==closed.time||['open','high','low','close'].every(k=>Math.abs(shown[k]-closed[k])<=tick*0.5))continue;
-      // The old candle is now behind the live head. The ordinary updateBar
-      // path ignores older timestamps, so correct the pair in one redraw.
-      if(tf==='1'&&o.setBarSeries&&o.rawBars.at(-1)?.time===closed.time+60000){
-        const corrected=o.rawBars.slice();
-        corrected[corrected.length-2]={...closed};
-        o.setBarSeries(corrected,{preserveView:true});
-        o.notifySessionsBars?.('history');
-      }else if(!parseTf(tf,symbol)?.native&&o.setBarSeries&&o.rawBars?.at(-1)?.time>closed.time){
-        const corrected=o.rawBars.slice();
-        corrected[corrected.length-2]={...closed};
-        o.setBarSeries(corrected,{preserveView:true});
-        o.notifySessionsBars?.('history');
-      }else Promise.resolve(o.healGap(closed.time-1)).catch(()=>{});
+  // Official closed-bar corrections. Vela's updateBar ignores bars older than the live head, so a
+  // confirmed closed bar is written into the series in place with one setBarSeries (view kept).
+  // While a pan or zoom is active (renderer.__ncInteractionUntil, performance.now() clock) a cell's
+  // patches wait in patchQueue. Each orchestrator then gets one history refresh in notifyQueue,
+  // never in the task that set the series. Both queues flush on an idle callback (1 s timeout) or
+  // on the next poll, whichever comes first; without requestIdleCallback the poll alone flushes.
+  // A stale-heal window uses the same queue entry (`heal`), so a heal and patches queued for one
+  // orchestrator commit together with one setBarSeries.
+  const patchQueue=new Map(),notifyQueue=new Map();
+  let deferRound=0,idleHandle=0;
+  const patchOpts=symbol=>({halfTick:0.5*10**-(catalog.get(symbol)?.digits??5),equity:isEquityTicker(symbol)});
+  const hasIdle=()=>typeof window.requestIdleCallback==='function';
+  function chartInteracting(chart){
+    const r=chart?.renderer?.renderer||chart?.renderer;
+    const until=Number(r?.__ncInteractionUntil)||0;
+    return until>0&&typeof performance!=='undefined'&&performance.now()<until;
+  }
+  // The orchestrator of a live chart that shows symbol/tf. Replay, a market switch and a heal load
+  // their own series, so those charts are left alone. A stale heal (`heal`) also targets a chart
+  // whose Vela gap heal is running and waits for it, because that heal only appends bars after the
+  // stale tail.
+  function patchTarget(chart,symbol,tf,heal=false){
+    const o=chart?.orchestrator;
+    if(chart?.market?.symbol!==cfg.prefix+symbol||tfName(chart.market.timeframe)!==tf||chart.replay?.state?.active||
+        !o?.live||o.replayQueue||(o.healing&&!heal)||o.switchingMarket||!o.canHeal?.()||
+        typeof o.setBarSeries!=='function'||!Array.isArray(o.rawBars))return null;
+    return o;
+  }
+  // Every patch is a closed bar, so in a cache it may also match the last row.
+  function patchCachedRows(rows,patches,opts){
+    const res=patchClosedBars(rows,patches,opts);
+    const last=rows.at(-1),p=last&&patches.find(x=>x.time===last.time);
+    if(p&&!pureSameBar(last,p,opts.halfTick)){res.bars[res.bars.length-1]={...p};res.changed=true}
+    return res;
+  }
+  // Vela cache store keys are `fxcm|TICKER|tf` (plus an optional `|session`). Arrays are replaced.
+  function storeSeriesFor(symbol,tf){
+    const store=workspace?.feed?.cache?.store,series=store?.series,hits=[];
+    if(typeof series?.entries!=='function'||typeof series.set!=='function')return {store,hits};
+    const prov=cfg.prefix.slice(0,-1).toLowerCase();
+    for(const [k,rows] of series.entries()){
+      const [p,t,f]=String(k).split('|');
+      if(p===prov&&String(t||'').toUpperCase()===symbol&&tfName(f)===tf&&Array.isArray(rows)&&rows.length)hits.push([k,rows]);
     }
+    return {store,hits};
+  }
+  function patchStoreSeries(symbol,tf,patches,opts){
+    const {store,hits}=storeSeriesFor(symbol,tf);
+    for(const [k,rows] of hits){
+      const res=patchCachedRows(rows,patches,opts);
+      if(res.changed)store.series.set(k,res.bars);
+    }
+  }
+  // `win` (a stale-heal window) joined to `loaded` by mergeHealedSeries. Bars at or after the last
+  // window bar that `loaded` already holds arrived live after the heal fetch (a gesture or a Vela
+  // gap heal can delay the commit), so they replace the window's copies.
+  function healedBars(loaded,win,symbol,tf){
+    const rows=Array.isArray(loaded)?loaded:[];
+    const bars=mergeHealedSeries(rows,win,(a,b)=>hasMissingTradingGap(a,b,tf,symbol)).bars;
+    const end=bars.at(-1)?.time;
+    const live=pureSorted(rows.filter(b=>b?.time>=end));
+    if(!live.length)return bars;
+    return bars.filter(b=>b.time<live[0].time).concat(live);
+  }
+  // A disconnected heal drops older cached bars, so the cached range then starts at the window.
+  function healStoreSeries(symbol,tf,windowFor){
+    const {store,hits}=storeSeriesFor(symbol,tf);
+    for(const [k,rows] of hits){
+      const bars=healedBars(rows,windowFor(rows),symbol,tf);
+      if(!bars.length)continue;
+      store.series.set(k,bars);
+      const from=store.coveredFrom?.get?.(k);
+      if(Number.isFinite(from)&&from<bars[0].time)store.coveredFrom.set?.(k,bars[0].time);
+    }
+  }
+  // The bar shown before the live head, from the live memo or a chart that ends at the head.
+  function headPredecessor(key,symbol,tf,head){
+    const rows=barMemo.get(key+':0')?.rows;
+    if(rows?.length>1&&rows.at(-1).time===head.time)return rows.at(-2);
+    for(const {chart} of workspace?.cells?.()||[]){
+      const bars=chart?.orchestrator?.rawBars;
+      if(chart?.market?.symbol===cfg.prefix+symbol&&tfName(chart.market.timeframe)===tf&&
+          Array.isArray(bars)&&bars.length>1&&bars.at(-1)?.time===head.time)return bars.at(-2);
+    }
+    return null;
+  }
+  function requestDeferredFlush(){
+    if(idleHandle||!hasIdle())return;
+    try{idleHandle=window.requestIdleCallback(()=>{idleHandle=0;flushDeferred(true)},{timeout:1000})||-1}catch{idleHandle=0}
+  }
+  // A queued entry waits during a gesture; one with a heal window also waits for a Vela gap heal.
+  const entryBusy=(o,entry)=>chartInteracting(entry.chart)||Boolean(entry.heal&&o.healing);
+  // One setBarSeries for a queue entry: the heal window joined to the shown series, then the patches.
+  function commitStaged(o,entry){
+    let bars=o.rawBars,changed=false;
+    if(entry.heal){bars=healedBars(bars,entry.heal,entry.symbol,entry.tf);changed=bars.length>0}
+    if(entry.patches.size){
+      const res=patchClosedBars(bars,[...entry.patches.values()],patchOpts(entry.symbol));
+      bars=res.bars;changed=changed||res.changed;
+    }
+    if(!changed)return;
+    try{o.setBarSeries(bars,{preserveView:true})}catch{return}
+    notifyQueue.set(o,{chart:entry.chart,round:deferRound});
+    requestDeferredFlush();
+  }
+  // Adds patches and/or a heal window to the orchestrator's entry, then commits the entry unless it
+  // must wait. A heal window supersedes the patches queued before it from its first bar on.
+  function stageSeries(o,chart,symbol,tf,patches,heal){
+    let entry=patchQueue.get(o);
+    if(entry&&(entry.chart!==chart||entry.symbol!==symbol||entry.tf!==tf)){patchQueue.delete(o);entry=null}
+    if(!entry)entry={chart,symbol,tf,patches:new Map(),heal:null};
+    if(heal?.length){
+      for(const t of [...entry.patches.keys()])if(t>=heal[0].time)entry.patches.delete(t);
+      entry.heal=heal;
+    }
+    for(const p of patches||[])entry.patches.set(p.time,p);
+    if(entryBusy(o,entry)){patchQueue.set(o,entry);return}
+    patchQueue.delete(o);
+    commitStaged(o,entry);
+  }
+  function flushDeferred(fromIdle){
+    if(!patchQueue.size&&!notifyQueue.size)return;
+    deferRound++;
+    const shown=new Set((workspace?.cells?.()||[]).map(c=>c?.chart));
+    for(const [o,entry] of [...patchQueue]){
+      if(!shown.has(entry.chart)||patchTarget(entry.chart,entry.symbol,entry.tf,Boolean(entry.heal))!==o){patchQueue.delete(o);continue}
+      if(entryBusy(o,entry))continue;
+      patchQueue.delete(o);
+      commitStaged(o,entry);
+    }
+    if(fromIdle||!hasIdle()){
+      for(const [o,n] of [...notifyQueue]){
+        // A series set in this flush is refreshed by the next one.
+        if(n.round>=deferRound||chartInteracting(n.chart))continue;
+        notifyQueue.delete(o);
+        if(!shown.has(n.chart)||n.chart.replay?.state?.active||o.replayQueue)continue;
+        try{o.notifySessionsBars?.('history')}catch{}
+      }
+    }
+    // An idle callback does not re-arm itself during a gesture; the next poll does.
+    if(!fromIdle&&(patchQueue.size||notifyQueue.size))requestDeferredFlush();
+  }
+  // Writes official closed bars (volume > 0, settled; any equity CFD bar) into the provider caches,
+  // the Vela cache store and every live chart that shows symbol/tf. A provisional successor opens
+  // at the confirmed close. Subscribers keep receiving bars from the callers and from the head.
+  function applyOfficial(symbol,tf,officialBars){
+    const key=symbol+':'+tf,head=heads.get(key),opts=patchOpts(symbol);
+    const patches=(Array.isArray(officialBars)?officialBars:[officialBars]).filter(b=>b&&Number.isFinite(b.time)&&
+      PURE_OHLC.every(k=>Number.isFinite(b[k]))&&pureOfficial(b,opts.equity)&&!b.unsettled&&!(head&&b.time>=head.time));
+    if(!patches.length)return;
+    for(const [k,memo] of barMemo){
+      if(!k.startsWith(key+':')||!memo?.rows?.length)continue;
+      const res=patchCachedRows(memo.rows,patches,opts);
+      if(res.changed)memo.rows=res.bars;
+    }
+    patchStoreSeries(symbol,tf,patches,opts);
+    const pred=head&&pureProvisional(head,opts.equity)?headPredecessor(key,symbol,tf,head):null;
+    if(pred&&Number.isFinite(pred.time)){
+      const next=patchClosedBars([pred,head],patches,opts).bars[1];
+      if(next!==head){
+        updateTail(key,next);
+        const set=subs.get(key);
+        if(set)for(const fn of set)try{fn({...next})}catch{}
+      }
+    }
+    for(const {chart} of workspace?.cells?.()||[]){
+      const o=patchTarget(chart,symbol,tf);
+      if(o)stageSeries(o,chart,symbol,tf,patches,null);
+    }
+    if(patchQueue.size)requestDeferredFlush();
+  }
+  // Settle queue. A provisional (volume 0) or unsettled closed bar among the last 8 shown bars is
+  // requested again 3 s, 9 s and 25 s after its bucket closed; an overdue try waits at least the
+  // gap to the previous try. Official results go through applyOfficial. poll() starts at most one
+  // due request at a time and no timer is set here. An entry is dropped once settled, after the
+  // third try, when its bar leaves the last 8 bars or on the last unsubscribe. Replay pauses the
+  // queue without spending tries. Equity CFDs are never provisional, so they are never queued.
+  const SETTLE_AFTER=[3000,9000,25000],SETTLE_WINDOW=8;
+  const settleQueue=new Map();
+  let settleBusy=false;
+  const settlePaused=()=>(workspace?.cells?.()||[]).some(c=>Boolean(c?.chart?.replay?.state?.active||c?.chart?.orchestrator?.replayQueue));
+  const settleOpen=b=>pureProvisional(b,false)||Boolean(b?.unsettled);
+  // Trading-clock ms (NY 17:00 = midnight) back to UTC ms, also next to a DST change.
+  function fromTradingMs(t){
+    let ms=t-2*3600000;
+    for(let i=0;i<3;i++)ms=t-(nyTradingMs(ms)-ms);
+    return ms;
+  }
+  // When the bucket that starts at `time` closes: the next bucket start as the provider buckets bars.
+  function bucketCloseAt(time,tf,symbol){
+    const spec=parseTf(tf,symbol);
+    if(!spec||!Number.isFinite(time))return NaN;
+    const c=spec.canonical;
+    if(spec.native&&!['D','W','M'].includes(c))return time+spec.bucketMs;
+    if(c==='D')return fromTradingMs((fxcmDayIdx(time)+1)*86400000);
+    if(c==='W')return fromTradingMs(((fxcmWeekIdx(time)+1)*7+3)*86400000);
+    if(c==='M'||spec.unit==='MO'){
+      const n=spec.native?1:spec.count,g=Math.floor(fxcmMonthIdx(time)/n)*n+n;
+      return fromTradingMs(Date.UTC(Math.floor(g/12),g%12,1));
+    }
+    // Other custom buckets can end early at a session edge: find the first minute of a later bucket.
+    let lo=time,hi=time+spec.bucketMs;
+    if(customBucketTime(hi-1,spec,symbol)===time)return hi;
+    while(hi-lo>60000){
+      const mid=lo+Math.max(60000,Math.floor((hi-lo)/120000)*60000);
+      if(mid>=hi)break;
+      if(customBucketTime(mid,spec,symbol)===time)lo=mid;else hi=mid;
+    }
+    return hi;
+  }
+  // The series shown for symbol/tf: the live memo, else `fallback`, else a live chart's bars.
+  function settleSeries(symbol,tf,fallback){
+    const memo=barMemo.get(symbol+':'+tf+':0')?.rows;
+    if(memo?.length)return memo;
+    if(Array.isArray(fallback)&&fallback.length)return fallback;
+    for(const {chart} of workspace?.cells?.()||[]){
+      const bars=chart?.orchestrator?.rawBars;
+      if(chart?.market?.symbol===cfg.prefix+symbol&&tfName(chart.market.timeframe)===tf&&!chart.replay?.state?.active&&
+          Array.isArray(bars)&&bars.length)return bars;
+    }
+    return null;
+  }
+  // The last 8 bars of `rows`, ending at the live head when the head is newer.
+  function lastShown(rows,head){
+    const win=(Array.isArray(rows)?rows:[]).slice(-SETTLE_WINDOW).filter(b=>Number.isFinite(b?.time));
+    if(Number.isFinite(head?.time)&&!(win.at(-1)?.time>=head.time))win.push(head);
+    return win.slice(-SETTLE_WINDOW);
+  }
+  // Queues the open closed bars among the last 8 bars of `rows` (the forming bar is never queued)
+  // and forgets bars that `rows` now shows as official.
+  function queueSettle(symbol,tf,rows){
+    const key=symbol+':'+tf;
+    if(!subs.has(key)||isEquityTicker(symbol)||!Array.isArray(rows)||rows.length<2)return;
+    const win=lastShown(rows,heads.get(key)),end=win.at(-1)?.time;
+    let q=settleQueue.get(key);
+    for(const b of win){
+      if(!(b.time<end))continue;
+      if(!settleOpen(b)){q?.delete(b.time);continue}
+      if(q?.has(b.time))continue;
+      const closeAt=bucketCloseAt(b.time,tf,symbol);
+      if(!Number.isFinite(closeAt))continue;
+      if(!q)settleQueue.set(key,q=new Map());
+      q.set(b.time,{time:b.time,closeAt,tries:0,dueAt:closeAt+SETTLE_AFTER[0]});
+    }
+    if(q&&!q.size)settleQueue.delete(key);
+  }
+  // Starts the oldest due settle request (one at a time). Native timeframes request `bars` back to
+  // the oldest pending bar plus 2 (at most 300); custom timeframes request ratio * (n + 2) base bars
+  // (at most 1500) and aggregate them.
+  function runSettle(){
+    if(settleBusy||!settleQueue.size||settlePaused())return;
+    const now=Date.now();
+    let pick=null;
+    for(const [key,q] of [...settleQueue]){
+      if(!subs.has(key)){settleQueue.delete(key);continue}
+      if(![...q.values()].some(e=>e.dueAt<=now))continue;
+      const [symbol,tf]=key.split(':');
+      const win=lastShown(settleSeries(symbol,tf),heads.get(key)),shown=new Map(win.map(b=>[b.time,b]));
+      const first=win[0]?.time,last=win.at(-1)?.time;
+      for(const e of [...q.values()]){
+        const b=shown.get(e.time);
+        if(!(e.time>=first&&e.time<last)||(b&&!settleOpen(b)))q.delete(e.time);
+      }
+      if(!q.size){settleQueue.delete(key);continue}
+      for(const e of q.values()){
+        if(e.dueAt<=now&&(!pick||e.dueAt<pick.dueAt))pick={key,symbol,tf,win,dueAt:e.dueAt};
+      }
+    }
+    const spec=pick&&parseTf(pick.tf,pick.symbol);
+    if(!spec){if(pick)settleQueue.delete(pick.key);return}
+    const {key,symbol,tf,win}=pick;
+    const oldest=Math.min(...settleQueue.get(key).keys());
+    const back=Math.max(1,win.filter(b=>b.time>oldest).length);
+    const set=subs.get(key);
+    settleBusy=true;
+    void (async()=>{
+      let rows=[];
+      try{
+        if(spec.native){
+          const res=await call('bars',{symbol,tf,to:'0',limit:String(Math.min(300,back+2))});
+          rows=cleanBars(res?.bars||[],tf,symbol);
+        }else{
+          const need=Math.min(1500,spec.ratio*(back+2));
+          const res=await call('bars',{symbol,tf:spec.baseTf,to:'0',limit:String(need)});
+          let raw=cleanBars(res?.bars||[],spec.baseTf,symbol);
+          if(spec.baseTf==='M'&&raw.length)raw=await repairMonthlyGaps(symbol,raw);
+          rows=aggregateCustomBars(raw,spec,symbol,true);
+        }
+      }catch{rows=[]}
+      try{
+        if(subs.get(key)!==set)return;
+        const end=Math.max(rows.at(-1)?.time??-Infinity,heads.get(key)?.time??-Infinity);
+        const official=rows.filter(b=>b.time<end&&pureOfficial(b,false)&&!b.unsettled);
+        if(official.length)applyOfficial(symbol,tf,official);
+        const q=settleQueue.get(key);
+        if(!q)return;
+        const settled=new Set(official.map(b=>b.time)),paused=settlePaused();
+        for(const e of [...q.values()]){
+          if(settled.has(e.time)){q.delete(e.time);continue}
+          if(paused||e.dueAt>now)continue;
+          e.tries++;
+          if(e.tries>=SETTLE_AFTER.length){q.delete(e.time);continue}
+          e.dueAt=Math.max(e.closeAt+SETTLE_AFTER[e.tries],Date.now()+SETTLE_AFTER[e.tries]-SETTLE_AFTER[e.tries-1]);
+        }
+        if(!q.size)settleQueue.delete(key);
+      }catch{}finally{settleBusy=false}
+    })();
   }
   function reconcile(key,symbol,tf,time,attempt=0){
     const set=subs.get(key);
@@ -706,24 +1135,18 @@
         if(subs.get(key)!==set||cur?.time!==time)return;
         if(latest?.time!==time){retry=true;return}
         if(Number(latest.volume||0)===0&&cur.close>0&&Math.abs(latest.close-cur.close)/cur.close>0.30){retry=true;return}
-        // Keep bids received during the round trip. On continuous FXCM zero-volume intraday trading,
-        // keep open continuous with prevClose unless FXCM confirms a real gap (>= 0.5%).
-        const isZeroVol=Number(latest.volume||0)===0;
-        const smallNoise=isZeroVol&&cur.open>0&&Math.abs(latest.open-cur.open)/cur.open<0.005;
-        const openGapOk=!smallNoise&&!(isZeroVol&&cur.open>0&&Math.abs(latest.open-cur.open)/cur.open>0.30);
-        const safeOpen=openGapOk?latest.open:cur.open;
-        const keepCurHigh=(openGapOk&&cur.high===cur.open)?cur.close:cur.high;
-        const keepCurLow=(openGapOk&&cur.low===cur.open)?cur.close:cur.low;
-        const corrected={...latest,open:safeOpen,close:cur.close,
-          high:Math.max(safeOpen,openGapOk?latest.high:cur.high,keepCurHigh,cur.close),
-          low:Math.min(safeOpen,openGapOk?latest.low:cur.low,keepCurLow,cur.close)};
+        // Keep bids received during the round trip. The open comes from the server bar only when FXCM
+        // confirmed it (volume > 0), else from the official previous close.
+        const step=['D','W','M'].includes(tf)?Infinity:tfStepMs(tf);
+        const corrected=reconcileLiveBar(cur,latest,bars.at(-2),step,{equity:isEquityTicker(symbol)});
         const memo=barMemo.get(key+':0');
         if(memo)rememberMemo(key+':0',cleanBars(memo.rows.concat(bars),tf,symbol),memo.complete);
         updateTail(key,corrected);
         if(['open','high','low','close','volume'].some(k=>cur[k]!==corrected[k])){
           for(const fn of set)try{fn({...corrected})}catch{}
         }
-        refreshClosed(symbol,tf,bars.at(-2));
+        applyOfficial(symbol,tf,[bars.at(-2)]);
+        queueSettle(symbol,tf,settleSeries(symbol,tf,bars));
       }catch{retry=true}finally{
         refreshing.delete(key);
         if(retry&&attempt<2&&subs.get(key)===set)reconcile(key,symbol,tf,time,attempt+1);
@@ -747,22 +1170,17 @@
         if(subs.get(key)!==set||cur?.time!==time)return;
         if(latest?.time!==time){retry=true;return}
         if(Number(latest.volume||0)===0&&cur.close>0&&Math.abs(latest.close-cur.close)/cur.close>0.30){retry=true;return}
-        const isZeroVol=Number(latest.volume||0)===0;
-        const smallNoise=isZeroVol&&cur.open>0&&Math.abs(latest.open-cur.open)/cur.open<0.005;
-        const openGapOk=!smallNoise&&!(isZeroVol&&cur.open>0&&Math.abs(latest.open-cur.open)/cur.open>0.30);
-        const safeOpen=openGapOk?latest.open:cur.open;
-        const keepCurHigh=(openGapOk&&cur.high===cur.open)?cur.close:cur.high;
-        const keepCurLow=(openGapOk&&cur.low===cur.open)?cur.close:cur.low;
-        const corrected={...latest,open:safeOpen,close:cur.close,
-          high:Math.max(safeOpen,openGapOk?latest.high:cur.high,keepCurHigh,cur.close),
-          low:Math.min(safeOpen,openGapOk?latest.low:cur.low,keepCurLow,cur.close)};
+        // Same open rule as reconcile(); day, week and month buckets always connect.
+        const step=spec.unit==='M'?spec.bucketMs:Infinity;
+        const corrected=reconcileLiveBar(cur,latest,bars.at(-2),step,{equity:isEquityTicker(symbol)});
         const memo=barMemo.get(key+':0');
         if(memo)rememberMemo(key+':0',cleanBars(memo.rows.concat(bars),spec.canonical,symbol),memo.complete);
         updateTail(key,corrected);
         if(['open','high','low','close','volume'].some(k=>cur[k]!==corrected[k])){
           for(const fn of set)try{fn({...corrected})}catch{}
         }
-        refreshClosed(symbol,spec.canonical,bars.at(-2));
+        applyOfficial(symbol,spec.canonical,[bars.at(-2)]);
+        queueSettle(symbol,spec.canonical,settleSeries(symbol,spec.canonical,bars));
       }catch{retry=true}finally{
         refreshing.delete(key);
         if(retry&&attempt<2&&subs.get(key)===set)reconcileCustom(key,symbol,spec,time,attempt+1);
@@ -804,6 +1222,7 @@
         updateTail(key,observed);
         delivered.set(key,tick.seq);keyEmitAt.set(key,Date.now());lastEmitAt=Date.now();
         for(const fn of set)try{fn({...observed})}catch{}
+        queueSettle(symbol,tf,settleSeries(symbol,tf,[prev,observed]));
         return;
       }
       if(isOutlierFlatBar(last,prev.close))return;
@@ -824,6 +1243,7 @@
       delivered.set(key,tick.seq);
       keyEmitAt.set(key,Date.now());lastEmitAt=Date.now();
       for(const fn of set)try{fn({...bar})}catch{}
+      queueSettle(symbol,tf,settleSeries(symbol,tf,rows));
     }).catch(()=>{}).finally(()=>{
       if(rolling.get(key)===ctx){rolling.delete(key);retryAfter.set(key,Date.now()+150)}
     });
@@ -842,7 +1262,10 @@
     // when FXCM Demo returned a stale higher-TF tail; only allow right at period rollover (<=5m).
     if(tf==='W'&&q.time-(start+86400000)>300000)return;
     if(tf==='D'&&q.time-start>300000)return;
-    return {time:start,open:q.bid,high:q.bid,low:q.bid,close:q.bid,volume:0,partial:true};
+    // Opens at the previous close and includes the bid. Equity CFDs keep their real session gap
+    // and open at the bid.
+    const bar=startLiveBar(isEquityTicker(symbol)?null:prev,q.bid,start);
+    return bar&&{...bar,partial:true};
   }
   function push(q,backlog=false){
     if(!Number.isFinite(q.bid)||q.bid<=0||q.time>Date.now()+10000||Date.now()-q.time>60000)return;
@@ -871,11 +1294,14 @@
           if(!openMarket)continue;
           const nextBucket=customBucketTime(q.time,spec,symbol);
           if(nextBucket<=prev.time)continue;
-          const open=(nextBucket-prev.time===spec.bucketMs)?prev.close:q.bid;
-          const nextBar={time:nextBucket,open,high:Math.max(open,q.bid),low:Math.min(open,q.bid),close:q.bid,volume:0};
+          // Opens at the previous close, also after a skipped bucket. Equity CFDs open at the bid
+          // after a skipped bucket (their real session gap).
+          const follows=nextBucket-prev.time===spec.bucketMs;
+          const nextBar=startLiveBar(isEquityTicker(symbol)&&!follows?null:prev,q.bid,nextBucket);
           updateTail(key,nextBar);delivered.set(key,q.seq);lastEmitAt=now;keyEmitAt.set(key,now);
           reconcileCustom(key,symbol,spec,nextBucket);
           for(const fn of set)try{fn({...nextBar})}catch{}
+          queueSettle(symbol,tf,settleSeries(symbol,tf,[prev,nextBar]));
           continue;
         }
         // Only advance one contiguous intraday candle on an actual fresh bid.
@@ -898,6 +1324,7 @@
       updateTail(key,bar);delivered.set(key,q.seq);lastEmitAt=Date.now();keyEmitAt.set(key,lastEmitAt);
       if(!sameBar)reconcile(key,symbol,tf,nextTime);
       for(const fn of set)try{fn({...bar})}catch{}
+      if(!sameBar)queueSettle(symbol,tf,settleSeries(symbol,tf,[prev,bar]));
     }
   }
   function pumpWarmQueue(){
@@ -1050,6 +1477,7 @@
         rememberMemo(memoKey,rows,isComplete&&!res.moreHistory);
       }
     }
+    if(isOpenEnd&&rows.length&&!tailIsStaleCliff)queueSettle(symbol,tf,rows);
     const prev=heads.get(key),last=rows.at(-1);
     const tickArrivedDuringFetch=(delivered.get(key)||0)>beforeSeq;
     // Also arm liveReady on open-ended {from: lastCached.time} tail refreshes from Vela's CachingDataFeed.
@@ -1117,6 +1545,7 @@
       }
       if(!prev||prev.time<=bars.at(-1).time||!tickArrived)updateTail(key,bars.at(-1));
       liveReady.add(key);
+      queueSettle(symbol,spec.canonical,bars);
       return bars;
     };
     if(anchor==='from'&&fromNum>0){
@@ -1337,10 +1766,12 @@
           }
         }
       }
+      // The live load that precedes a subscription ran before subs had the key.
+      queueSettle(symbol,tf,settleSeries(symbol,tf));
       schedule(0);
       return ()=>{
         const set=subs.get(key);set?.delete(cb);
-        if(!set?.size){const st=staleHealTimers.get(key);if(st)clearTimeout(st);staleHealTimers.delete(key);staleHealTries.delete(key);rolling.delete(key);retryAfter.delete(key);subs.delete(key);liveReady.delete(key);heads.delete(key);delivered.delete(key);keyEmitAt.delete(key);subscribedAt.delete(key);}
+        if(!set?.size){const st=staleHealTimers.get(key);if(st)clearTimeout(st);staleHealTimers.delete(key);staleHealTries.delete(key);rolling.delete(key);retryAfter.delete(key);subs.delete(key);liveReady.delete(key);heads.delete(key);delivered.delete(key);keyEmitAt.delete(key);subscribedAt.delete(key);settleQueue.delete(key);}
       };
     }
   };
@@ -1375,6 +1806,8 @@
         const rawRows=cleanBars(res?.bars||[],reqTf,symbol);
         const rows=spec.native?rawRows:aggregateCustomBars(rawRows,spec,symbol,false);
         if(!rows.length)return;
+        // The first aggregated bucket of a short base window can be partial.
+        const settleRows=spec.native?rows:rows.slice(1);
         const active=subs.get(key);
         if(!active?.size)return;
         const tail=rows.at(-1);
@@ -1398,6 +1831,7 @@
           liveReady.add(key);
           for(const fn of active)try{fn({...tail})}catch{}
           keyEmitAt.set(key,Date.now());lastEmitAt=Date.now();
+          queueSettle(symbol,tf,settleSeries(symbol,tf,settleRows));
           return;
         }
         const prev=heads.get(key);
@@ -1425,11 +1859,13 @@
           keyEmitAt.set(key,Date.now());lastEmitAt=Date.now();
           for(const fn of active)try{fn({...bar})}catch{}
         }
+        queueSettle(symbol,tf,settleSeries(symbol,tf,settleRows));
       }).catch(()=>{}).finally(()=>{barFallbackCount=Math.max(0,barFallbackCount-1)});
     }
   }
   function schedule(ms){clearTimeout(timer);timer=setTimeout(poll,ms)}
   async function poll(){
+    try{flushDeferred(false)}catch{}
     if(busy)return;
     busy=true;
     try{
@@ -1484,6 +1920,7 @@
         }
         seq=res.seq;
         maybePollStalledBars();
+        try{runSettle()}catch{}
       }
       // Keep the quote & drawing path hot. Throttle DOM status scans during steady ready state.
       if(!document.hidden&&(Date.now()-lastAttach>=2000||nextPhase!=='ready'))attach();
@@ -1493,14 +1930,13 @@
     }finally{
       busy=false;
       const fresh=[...quotes.values()].some(q=>Date.now()-q.time<15000);
-      const m1Edge=Date.now()%60000;
       const tc=tierCfg();
       const activePoll=tc?.tickPollMs??120;
       const hiddenPoll=tc?.tickPollHiddenMs??900;
-      const rapid=(m1Edge<4000||m1Edge>59000)&&[...subs.keys()].some(k=>k.endsWith(':1'));
       const backoff=failStreak>0?Math.min(5000,700*2**(Math.min(failStreak,3)-1)):0;
-      const base=document.hidden?(subs.size?hiddenPoll:5000):!subs.size?2200:failStreak>0?backoff:phase!=='ready'?3500:fresh?(rapid?10:activePoll):2500;
-      schedule(base===10?10:jitter(base));
+      // Same cadence at every second of the minute: no 10 ms burst around the 1m candle close.
+      const base=document.hidden?(subs.size?hiddenPoll:5000):!subs.size?2200:failStreak>0?backoff:phase!=='ready'?3500:fresh?activePoll:2500;
+      schedule(jitter(base));
     }
   }
   for(const ev of ['noobchart:workspace-mounted','noobchart:tabs-changed','DOMContentLoaded','noobchart:watchlist-mount'])

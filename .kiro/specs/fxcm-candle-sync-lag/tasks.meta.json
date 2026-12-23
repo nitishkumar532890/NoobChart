@@ -1,0 +1,985 @@
+{
+  "pbtResults": {
+    "5.3 Write property test for the FXCM bucket grid": {
+      "status": "passed",
+      "lastRunTimestamp": 1798013990897
+    },
+    "5.4 Write property test for heal aggregation": {
+      "status": "passed",
+      "lastRunTimestamp": 1798014632277
+    },
+    "5.5 Write property test for the settled prefix": {
+      "status": "passed",
+      "lastRunTimestamp": 1798015010930
+    },
+    "6.4 Write property test for server forming bars": {
+      "status": "passed",
+      "lastRunTimestamp": 1798017256315
+    },
+    "6.5 Write property test for provisional re-anchoring": {
+      "status": "passed",
+      "lastRunTimestamp": 1798018497304
+    },
+    "7.4 Write property test for SSE parsing": {
+      "status": "passed",
+      "lastRunTimestamp": 1798021872578
+    },
+    "7.5 Write property test for local tick snapshots": {
+      "status": "passed",
+      "lastRunTimestamp": 1798023670877
+    },
+    "9.7 Write property test for live open selection": {
+      "status": "passed",
+      "lastRunTimestamp": 1798037021772
+    },
+    "9.8 Write property test for closed-bar patches": {
+      "status": "passed",
+      "lastRunTimestamp": 1798038175678
+    },
+    "9.9 Write property test for the stale-heal merge": {
+      "status": "passed",
+      "lastRunTimestamp": 1798039242919
+    },
+    "10.2 Write property test for tier configs": {
+      "status": "passed",
+      "lastRunTimestamp": 1798043210278
+    }
+  },
+  "executionHistory": {
+    "1.1 Add fast-check and the server staging helper": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966547114
+      },
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966584344
+      },
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966880022
+      }
+    ],
+    "1.2 Add a reusable vm harness for the FXCM provider": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966547280
+      },
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966913895
+      },
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797967797712
+      }
+    ],
+    "2.1 Write server exploration tests E1 and E2": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966547415
+      },
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797967820325
+      },
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797968136376
+      }
+    ],
+    "2.2 Write Mac engine exploration tests E3, E7 and E12": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966547548
+      },
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797968169784
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798009742905
+      }
+    ],
+    "2.3 Write client exploration tests E4, E5, E6, E8, E10 and E11": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966547701
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798009781213
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798010282204
+      }
+    ],
+    "2.4 Write device tier exploration test E9": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966547839
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798010298179
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798010471667
+      }
+    ],
+    "3.1 Write bucket and forming-bar preservation properties": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966548114
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798010497032
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798010768760
+      }
+    ],
+    "3.2 Write official-row and equity preservation properties": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966548328
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798010788261
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798011244377
+      }
+    ],
+    "3.3 Write device tier preservation checks": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966548495
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798011264673
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798011607578
+      }
+    ],
+    "3.4 Run the baseline": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966548674
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798011622961
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798011824561
+      }
+    ],
+    "4. Checkpoint: exploration tests fail and preservation tests pass": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966548847
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798011838177
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798012276681
+      }
+    ],
+    "5.1 Implement the bucket, provisional and settled-prefix helpers": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966549024
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798012298948
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798012837600
+      }
+    ],
+    "5.2 Make aggregation, healing and canonicalization grid-aware": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966549190
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798012855288
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798013618234
+      }
+    ],
+    "5.3 Write property test for the FXCM bucket grid": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966549361
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798013643818
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798014032489
+      }
+    ],
+    "5.4 Write property test for heal aggregation": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966549526
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798014049859
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798014667194
+      }
+    ],
+    "5.5 Write property test for the settled prefix": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966549696
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798014685709
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798015095840
+      }
+    ],
+    "6.1 Update `azure-fxcm/candle-db.mjs`": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966549877
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798015119352
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798015557000
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798017402793
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798018038387
+      }
+    ],
+    "6.2 Update `azure-fxcm/server.mjs`": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966550098
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798015574824
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798015853813
+      }
+    ],
+    "6.3 Create `azure-fxcm/repair-candles.mjs`": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966550270
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798015878119
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798016661462
+      }
+    ],
+    "6.4 Write property test for server forming bars": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966550468
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798016680335
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798017309906
+      }
+    ],
+    "6.5 Write property test for provisional re-anchoring": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966550647
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798018062747
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798018560956
+      }
+    ],
+    "6.6 Write example tests for the serve policy and the repair script": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966550824
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798018580222
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798019068655
+      }
+    ],
+    "7.1 Store only settled history": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966550984
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798019087949
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798019764111
+      }
+    ],
+    "7.2 Create `desktop/fxcm/tick-stream.mjs`": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966551146
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798019790558
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798020349970
+      }
+    ],
+    "7.3 Wire the stream into `desktop/fxcm-feed.mjs` and the app bundle": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966551346
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798020372681
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798021488562
+      }
+    ],
+    "7.4 Write property test for SSE parsing": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966551531
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798021507404
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798021928008
+      }
+    ],
+    "7.5 Write property test for local tick snapshots": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966551696
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798021951151
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798023745332
+      }
+    ],
+    "7.6 Write example tests for stream fallback and credentials": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966551876
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798023770230
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798026446600
+      }
+    ],
+    "8. Checkpoint: server and engine tests pass": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966552043
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798026466239
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798028410057
+      }
+    ],
+    "9.1 Add the pure helpers": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966552228
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798028436413
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798029039733
+      }
+    ],
+    "9.2 Use the helpers for live bar creation and reconcile": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966552412
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798029062732
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798029617701
+      }
+    ],
+    "9.3 Replace `refreshClosed` with the patch applier": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966552743
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798029648170
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798030566431
+      }
+    ],
+    "9.4 Add the settle queue to the poll loop": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966553076
+      },
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798030595972
+      },
+      {
+        "executionId": "8e8d14fc-c6e6-4d8c-ac93-3e6089be7a31",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798031138411
+      },
+      {
+        "executionId": "8e8d14fc-c6e6-4d8c-ac93-3e6089be7a31",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798032578095
+      }
+    ],
+    "9.5 Merge stale-heal results into the loaded series": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966553265
+      },
+      {
+        "executionId": "8e8d14fc-c6e6-4d8c-ac93-3e6089be7a31",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798032606546
+      },
+      {
+        "executionId": "8e8d14fc-c6e6-4d8c-ac93-3e6089be7a31",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798034258063
+      }
+    ],
+    "9.6 Remove the minute-edge polling burst": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966553541
+      },
+      {
+        "executionId": "8e8d14fc-c6e6-4d8c-ac93-3e6089be7a31",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798034281385
+      },
+      {
+        "executionId": "8e8d14fc-c6e6-4d8c-ac93-3e6089be7a31",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798035208015
+      }
+    ],
+    "9.7 Write property test for live open selection": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966553739
+      },
+      {
+        "executionId": "8e8d14fc-c6e6-4d8c-ac93-3e6089be7a31",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798035236738
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798037462648
+      }
+    ],
+    "9.8 Write property test for closed-bar patches": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966554063
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798037494557
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798038331135
+      }
+    ],
+    "9.9 Write property test for the stale-heal merge": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966554198
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798038359823
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798039428917
+      }
+    ],
+    "9.10 Write example tests for cadence, gestures, settling and replay": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966554419
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798039464753
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798041154329
+      }
+    ],
+    "10.1 Split hardware and pressure tiers": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966554663
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798041178037
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798042074493
+      }
+    ],
+    "10.2 Write property test for tier configs": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966554914
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798042129796
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798043270046
+      }
+    ],
+    "11. Checkpoint: full local regression": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966555057
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798043289418
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798043557887
+      }
+    ],
+    "12.1 Inspect the VM read-only": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966555196
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798043589803
+      },
+      {
+        "executionId": "326d35cc-eca9-4801-b934-1e6515ce9014",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798046491325
+      }
+    ],
+    "12.2 Back up, upload and restart": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966555331
+      },
+      {
+        "executionId": "326d35cc-eca9-4801-b934-1e6515ce9014",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798046524296
+      },
+      {
+        "executionId": "b8110051-1cc9-42cc-a92b-5d0b8f6053be",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798047289951
+      }
+    ],
+    "12.3 Back up and repair the candle database": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966555467
+      },
+      {
+        "executionId": "b8110051-1cc9-42cc-a92b-5d0b8f6053be",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798047311846
+      },
+      {
+        "executionId": "b8110051-1cc9-42cc-a92b-5d0b8f6053be",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798047493176
+      }
+    ],
+    "12.4 Verify the live API": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966555764
+      },
+      {
+        "executionId": "b8110051-1cc9-42cc-a92b-5d0b8f6053be",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798047517024
+      },
+      {
+        "executionId": "b8110051-1cc9-42cc-a92b-5d0b8f6053be",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798048063383
+      }
+    ],
+    "13.2 Build and install the app": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966555881
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798044002555
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798044244982
+      }
+    ],
+    "13.3 Verify the running app": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966555997
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798044274740
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798045321744
+      }
+    ],
+    "14. Final checkpoint": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797966556132
+      },
+      {
+        "executionId": "b8110051-1cc9-42cc-a92b-5d0b8f6053be",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798048088939
+      },
+      {
+        "executionId": "b8110051-1cc9-42cc-a92b-5d0b8f6053be",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798048216178
+      }
+    ],
+    "1. Set up test tooling": [
+      {
+        "executionId": "4371f7ea-88af-4ac6-8fa9-92e944c59979",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1797967797959
+      }
+    ],
+    "2. Write bug exploration tests (must fail on the unfixed code)": [
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798010471953
+      }
+    ],
+    "3. Write preservation tests (must pass on the unfixed code)": [
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798011824825
+      }
+    ],
+    "5. Fix the shared bar helpers in `desktop/fxcm/canonical-bars.mjs`": [
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798015095967
+      }
+    ],
+    "6. Fix the Azure candle store and API server": [
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798019068992
+      }
+    ],
+    "7. Fix the Mac engine history and add the tick stream": [
+      {
+        "executionId": "c1b7c073-654b-4eba-8e5d-2e0c4135fe6a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798026446769
+      }
+    ],
+    "9. Fix the WebView FXCM provider in `desktop/macos/fxcm-provider.js`": [
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798041154456
+      }
+    ],
+    "10. Fix the device tier in `desktop/macos/device-tier.js`": [
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798043270272
+      }
+    ],
+    "13.1 Bump the version to v.1.1.1.67": [
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798043813499
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798043857894
+      },
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798043977122
+      }
+    ],
+    "13. Rebuild and verify the Mac app": [
+      {
+        "executionId": "a934f7fc-2ed9-46ef-a266-c56e10d4527a",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798045321891
+      }
+    ],
+    "12. Deploy the Azure server fix (user approval before each change on the VM)": [
+      {
+        "executionId": "b8110051-1cc9-42cc-a92b-5d0b8f6053be",
+        "chatSessionId": "sess_0e52b32d-d042-4cfc-8a61-6ea879f234a2",
+        "timestamp": 1798048063729
+      }
+    ]
+  }
+}
