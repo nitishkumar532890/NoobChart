@@ -1,0 +1,705 @@
+# Implementation Plan
+
+## Overview
+
+Fix the P0 defects in bugfix.md: FXCM history that jumps between eras, Replay that stalls after a lower-timeframe switch, clipped watchlist tickers and the false "Sync off" pill. The work follows the layers of design.md: the shared gap rule (`desktop/fxcm/canonical-bars.mjs`), the Azure FXCM server (`azure-fxcm/`), the Mac engine (`desktop/fxcm/`, `desktop/fxcm-feed.mjs`, `desktop/mac-engine.mjs`), the WebView FXCM provider (`desktop/macos/fxcm-provider.js`), the Vela build patches (`vela-patches/`, `build.mjs`) with the Replay wrapper (`desktop/macos/tv-replay.js`, `desktop/macos/chart-runtime.js`, `chart/replay-bar.js`), the watchlist (`src/components/WatchlistPanel.tsx`) and sync (`chart/global-sync.js`, `market-chart.js`, `src/components/TerminalQuickBar.tsx`).
+
+The order follows the bugfix workflow. Task 1 adds the missing test tooling. Task 2 writes exploration tests E1–E15 and runs them on the UNFIXED code, where they must fail. Task 3 writes preservation tests by observing the unfixed code, and they must pass on it. Tasks 5–19 fix one layer at a time. Each property test comes right after the code it tests, and a checkpoint follows each layer. Task 20 re-runs the exploration and preservation tests and adds the integration tests. Task 21 verifies the build and the installed app on this Mac. Task 22 deploys the server fix to the Azure FXCM VPS after explicit approval.
+
+Hard constraints for every task:
+
+- Never edit `chart/scroll-physics.js`. Its SHA-256 lock (`build.mjs:4-8`) must keep passing.
+- Keep the names and value formats of `nc_w2_global_drawings_v1`, `nc_w2_drawing_tombstones_v1` and `w2-drawing-upload-at`. The only new storage is `nc_w2_global_sync_repair_v1`, `nc_w2_global_sync_user_v1` and the optional `drawingsSync` field of a tab entry in `noobchart_tabs_state_v1:<win>`.
+- Tests never read `azure.key`, `FEED_KEY` or any other key file, and never open a network connection. Use `desktop/tests/helpers/fxcm-harness.mjs`, `desktop/tests/helpers/stage-server.mjs` and mocked `page` or `remote` functions. Call `createFeed` only with `enabled = false`. Never import `azure-fxcm/server.mjs`, because it spawns the ingestor at load time.
+- Never print or log secrets, environment variables, systemd `Environment=` lines or key-shaped strings, whether in code, tests, reports or terminal output.
+- No Vercel deploys. Never touch `noobchart-my` (172.197.220.58). The live Azure FXCM VPS changes only in task 22, after explicit user approval. Replacing `/Applications/NoobChart.app` waits for user confirmation.
+- Watchlist and pill changes follow AGENTS.md: existing `var(--c-*)` tokens and the `design-tokens.css` / `src/styles/shadcn.css` values, `tabular-nums` for numbers, no new motion, no animation on in-chart notices, no toast per tick, and no new dependencies (fast-check 4 is already a devDependency).
+- Do not change the `bars` or `meta` schema, `azure-fxcm/fxcm_ingestor.cpp`, `azure-fxcm/repair-candles.mjs`, `desktop/macos/sync-guard.js`, `desktop/macos/NoobChartApp.swift`, `workspace-cloud.mjs`, `chart/providers.js`, auth code or Supabase schemas. The only change to non-FXCM provider code is the test export in task 1.4.
+- Run `npm run build` before `node --test desktop/tests/*.test.mjs` whenever `chart/`, `src/`, `market-chart.js`, `workspace-cloud.mjs`, `build.mjs` or `vela-patches/` changed.
+- Property tests use fast-check with `numRuns: 200` and the generators in `desktop/tests/helpers/p0-fixtures.mjs`.
+- Exploration test titles start with their ID and layer (for example `E1 server:`), so each checkpoint can name which ones must pass by then. If an exploration test passes on the unfixed code and is not one of the expected passes named in task 2, stop, report it and ask the user before continuing.
+
+## Tasks
+
+- [x] 1. Add the missing test tooling
+  - [x] 1.1 Stage `gap-report.mjs` with the server modules
+    - In `desktop/tests/helpers/stage-server.mjs`, add `['azure-fxcm/gap-report.mjs', false]` to `SERVER_FILES`
+    - Import it only when it is staged, and return `gapReport` and `gapReportPath` the same way as `repair` and `repairPath`; note in the header comment that its `main()` must not run on import
+    - Existing callers keep working: run `node --test desktop/tests/fxcm-candle-db.test.mjs desktop/tests/fxcm-sync-exploration.test.mjs desktop/tests/fxcm-sync-fix.test.mjs desktop/tests/fxcm-sync-preserve.test.mjs`
+    - _Requirements: 3.12, 3.14_
+  - [x] 1.2 Move the existing Vela patch pairs verbatim into `vela-patches/` (no behavior change)
+    - Create `vela-patches/replay.mjs` with the Replay pairs of the chunk-P5CV6FJE chain in `build.mjs:1812-1899`: the facade `setTicks`/`loadMore` pair (1813), `replayCarry` (1817), the carry pairs (1821, 1833), `setMarket` (1825, 1829), the `startLive` guard (1837), the tape cut (1869), `replay:start` (1873), the method block (1877-1878) that defines `replayLoadMore`, `loadReplayWindowAt`, `canChangeReplayResolution` and `replayLoadForward`, the step pairs (1881, 1889), the state pair (1885) and the `endReplay` pairs (1893, 1897)
+    - Create `vela-patches/series-guard.mjs` with the `backfillHistory` pair (1857-1858), and `vela-patches/sync-source.mjs` with the `applySyncSetting` pair of the chunk-4RHDE7YW chain (`build.mjs:1243-1244`)
+    - Each module exports named triples `[from, to, expectedCount]` and `apply(src)`. `apply` counts every match first and throws `vela-patches/<module>: <name> matched N, expected M` on a mismatch. It then uses `String.prototype.replace` for a count of 1 and `replaceAll` above 1, so `$` patterns behave exactly as today
+    - In `build.mjs`, import the modules and call each `apply` at the chain position of the pairs it replaces, so the chain order does not change. The drawing pairs (1840-1855) and every other pair stay inline
+    - Every moved `from` must match the vendored chunk text with its expected count. If one only matches after an earlier inline pair, move that earlier pair into the same module in chain order
+    - Prove that the move changes nothing: run `npm run build`, record `shasum -a 256 public/*.js public/chunks/*.js` (without `public/build-id.json`), move the pairs, build again and compare. Every hash must match
+    - Run `git diff --quiet chart/scroll-physics.js`
+    - _Requirements: 3.8, 3.11, 3.14_
+  - [x] 1.3 Add the Vela patch test helper
+    - Create `desktop/tests/helpers/vela-patch.mjs` with:
+      - `readVendoredChunk(file)`, which reads `node_modules/@luxalgo/vela/dist/<file>`
+      - `patchedChunk(file, modules)`, which applies the given `vela-patches/*.mjs` modules in order through their `apply`
+      - `countMatches(src, from)`
+      - `extractClass(src, name)` and `extractMethod(src, className, method)`, which slice balanced-brace source for vm use and skip braces inside strings and template literals
+      - `createFakeReplayController(opts)` with `rawBars`, `replayQueue`, a `feed.loadRange` mock, an `events.emit` recorder, `setBarSeries`, `applyBar`, `completeReveal`, `prefetchTicks`, `endReplay`, `replayPause`, `barIntervalMs`, `config.market` and fake timers that advance manually
+    - Self-test in `desktop/tests/vela-patch-helper.test.mjs`: each module applies to its vendored chunk with the expected counts; `extractClass(src, 'BarStore')` runs in vm and merges two pages exactly like the vendored class; the methods defined by the `build.mjs:1877-1878` pair can be extracted from the patched text and bound to the fake controller
+    - _Requirements: 3.8, 3.14_
+  - [x] 1.4 Export `createBarSubscription` for tests
+    - In `chart/broker-feeds.js:68`, add a named export of `createBarSubscription` and change nothing else, so E6 and Property 5 can drive the cTrader live path with a fake tick hub
+    - If importing `chart/broker-feeds.js` in Node fails on browser globals, stub them in the test (`globalThis.window`, `localStorage`) before the dynamic import; do not change the module for that
+    - _Requirements: 2.7, 3.8_
+  - [x] 1.5 Add the shared generators and era fixtures
+    - Create `desktop/tests/helpers/p0-fixtures.mjs` with:
+      - Bars on the FXCM grid (UTC grid for 1m–1H, New York 17:00 grid for 2H and 4H, New York session calendar for D, W and M, custom 10, 45 and 180 minutes) for EURUSD, XAUUSD, USOIL, NAS100, an equity CFD with a `.US` suffix and BTCUSD
+      - Closure shapes: weekends, the 17:00 break, Jan 1, Dec 25, Good Friday plus Easter Monday, a 3-day Christmas closure, a Lunar New Year closure of 3–4 weekdays, the 4-day September 2001 closure, a BTCUSD weekend closure of up to 2 calendar days and equity overnights
+      - fast-check arbitraries for optional suspect gaps and for holes of 10–6,000 trading days (W: 2–300 weeks, M: 6–150 months)
+      - Era fixtures: XAUUSD 15m 2024-08-27..2024-10-02 (about 2,508–2,647) plus 2026-10-19..2026-12-22 (about 4,100); USOIL 15m 2020-02-10..2020-03-17 (about 40) plus 2026-08 (about 82); XAUUSD 2H shaped like `history-v33-back-11.json` (2009-02-24..2009-09-09 near 991 plus 2026-03-16..2026-03-18 near 5,004)
+      - A test-only oracle `isEraJump(prevTime, nextTime)` (more than 30 calendar days apart), which exploration tests use on the unfixed code, where `classifyBarGap` does not exist yet
+    - Fixtures are synthetic; no test reads the real snapshot files
+    - _Requirements: 3.12_
+  - [x] 1.6 Snapshot the unfixed code for preservation comparisons
+    - Before any fix, copy these files into `desktop/tests/fixtures/p0-legacy/` with the same relative import layout: `desktop/fxcm-feed.mjs` and every `desktop/fxcm/*.mjs`; `azure-fxcm/candle-db.mjs` with flat copies of `canonical-bars.mjs`, `calendar-history.mjs` and `altare-months.mjs`; `desktop/macos/tv-replay.js`; `vela-patches/*.mjs`; `chart/global-sync.js`
+    - Record each file's `git hash-object` value in `desktop/tests/fixtures/p0-legacy/SOURCES.txt`
+    - Create `desktop/tests/helpers/p0-legacy.mjs`. It loads the copies (dynamic imports, and `tv-replay.js` through vm as in `tv-replay.test.mjs`) and holds the unfixed pill expression from `TerminalQuickBar.tsx:137` and the unfixed watchlist formatting functions
+    - Never edit these copies after this task
+    - _Requirements: 3.1, 3.7, 3.14_
+  - [x] 1.7 Add the watchlist layout model
+    - Create `desktop/tests/helpers/watchlist-layout.mjs`. It reads the header and row class strings from `src/components/WatchlistPanel.tsx` (`:268`, `:407`, `:414-440`) and parses the grid template (`px`, `ch`, `var(--wl-*)` with supplied values, `minmax(0,1fr)`), gaps, insets, fixed widths and flex `shrink` factors. For a panel width and the text widths, it computes the width of the symbol column, the ticker and the tag in each row
+    - Text widths come from a fixed per-character table for the 12 px ticker and the tag font (XAUUSD about 48 px, the FXCM tag about 34 px, per design section 13), so results are deterministic
+    - It handles the `@min-[17rem]/wl:` container variant (tag hidden below a 272 px root width)
+    - _Requirements: 2.12_
+  - [x] 1.8 Add the sync test environment
+    - Create `desktop/tests/helpers/sync-env.mjs` with fake `window` objects that each have their own `localStorage`, cross-window `storage` events, `location`, `CustomEvent` dispatch, `BroadcastChannel = undefined` and `__ncSyncGuardInstalled` on or off
+    - `importGlobalSync(env)` imports `chart/global-sync.js` with a cache-busting query (`?case=N`) after it installs the environment
+    - _Requirements: 3.10_
+  - [x] 1.9 Confirm the tooling baseline
+    - Run `npm run build` (task 1.4 changed `chart/`), then `node --test desktop/tests/*.test.mjs`. The 227 existing tests and the helper self-test pass
+    - _Requirements: 3.14_
+
+- [x] 2. Write the bug condition exploration tests (BEFORE any fix)
+  - **CRITICAL**: write and run these on the UNFIXED code. They must FAIL, and a failure confirms the defect. Do not fix the code or the test when a test fails
+  - All tests go in `desktop/tests/p0-exploration.test.mjs`. Each test asserts the expected behavior from design `expectedBehavior`, so the same test passes after the fix. Where a fixed helper does not exist yet, the test uses it when it is exported and otherwise models today's composition from the cited lines, and it asserts that the cited source still contains that composition
+  - Expected passes on the unfixed code: the cTrader part of E6 and the intraday-only round trip in E10. Every other test must fail, including the FXCM parts of E6 (found in task 2.5; the fix is in task 11). If any other test passes, or if the cTrader part of E6 fails, stop and ask the user
+  - Record each counterexample (the inputs and the wrong value) in a comment above its test
+  - [x] 2.1 Server exploration tests E1 and E2
+    - E1: store the two XAUUSD 15m eras from `p0-fixtures.mjs` in a staged candle store (`stageServer().openDb()`). Call `getConnectedBars` when it is exported, else `getBars` (`candle-db.mjs:354-379`), with `to` = the first recent-era bar − 1. Assert that no served row is at or before the old era's last bar unless the answer marks the hole with `noData` or `gapBefore` (oracle `isEraJump`)
+    - E1 expected counterexample: the newest served row is 2024-10-02 (about 2,647), next to the 2026 window (about 4,100)
+    - E2: with the same store and 300 holed rows at or before the cursor, take the serve decision from `historicalServePlan` when it is exported, else from `liveServeMode({to, cachedCount: rows.length, ...})` (`candle-db.mjs:130-143`, called from `server.mjs:164-174`). Assert that the decision is not `db` (expected `fill`)
+    - E2 expected counterexample: `db`, so FXCM is never asked
+    - _Requirements: 1.1, 1.2, 2.1, 2.2_
+  - [x] 2.2 Mac engine exploration test E3
+    - Build `historyReader(remote, {now, store})` (`history-reader.mjs:6`) with a mocked remote that returns a holed XAUUSD 15m page for a historical cursor, and a temp-dir `historyStore`
+    - Assert that the `|back` snapshot saved by `page` (`:82`) holds no era jump and that `ranges.read` at `gapBefore − 1` returns no old-era rows, or `noData`
+    - Write a snapshot shaped like `history-v33-back-11.json` (XAUUSD|120|back) through `historyStore(tmp).save`, read it back with `historyStore(tmp).read` and assert that only the 2026-03-16..2026-03-18 rows come back
+    - Expected counterexamples: the saved snapshot holds the hole; `read` returns rows that end at `gapFrom`; the 2009 era is served
+    - _Requirements: 1.3, 2.3, 2.4_
+  - [x] 2.3 Mac engine exploration test E4 (engine part)
+    - Call `loadHistory(page, args, {limit, anchor: 'to'})` (`fxcm-feed.mjs:424`) with a mocked `page` whose second older page is the old USOIL 15m era
+    - Assert that the result has no era jump (the join is at `fxcm-feed.mjs:542`)
+    - Expected counterexample: the result joins 2020 bars (about 40) and 2026 bars (about 82)
+    - _Requirements: 1.4, 2.3, 2.5_
+  - [x] 2.4 Gap rule exploration test E5
+    - Cases: a two-year hole on D, W and M, a two-year hole on an equity CFD intraday series, and a gap made only of Dec 25. Assert that the rule used for history merges reports a hole for each hole case and no hole for the holiday. Use `classifyBarGap` when it is exported, else `hasMissingTradingGap` (`canonical-bars.mjs:400-410`), the only rule today
+    - Expected counterexample: `hasMissingTradingGap` returns false for every D, W, M and equity hole, so no rule tells a hole from a holiday
+    - _Requirements: 1.5, 2.6_
+  - [x] 2.5 Live candle exploration test E6 (expected to pass)
+    - Check the Property 5 invariants on today's code: the FXCM pure helpers in `window.__ncFxcmPure` (`startLiveBar`, the tick update rule, `reconcileLiveBar` with official and provisional bars) and the FXCM provider `push()` and `reconcile()`, both through `fxcm-harness.mjs`, and the cTrader `createBarSubscription` path (exported in 1.4) with a fake tick hub
+    - Expected outcome (found in this task on the unfixed code): the cTrader part passes; the FXCM `reconcileLiveBar` parts fail (high/low drop below/above a streamed bid after the official open is adopted); the fix is task 11.8. The badge part of clause 1.6 still rests on the live check in task 21.4
+    - Counterexample (pure): previous close 2600.01, bids 2600.00, 2600.01 and 2600.00, and an official bar that saw only 2600.00. `reconcileLiveBar` returns high 2600.00, below the streamed bid 2600.01
+    - Counterexample (provider, fast-check seed 1639114488, shrunk): XAUUSD 1m. The last B0 bid (2026-01-13 01:00Z) is 2599.98, so the rollover opens B1 at 2599.98 on bid 2599.97. The official B1 bar saw only that bid (OHLC 2599.97, volume 1), and bids 2599.98 and 2599.97 arrive during the reconcile round trip. `reconcile()` emits OHLC 2599.97 with volume 1, so high 2599.97 is below the streamed bid 2599.98
+    - Cause: `reconcileLiveBar` (`fxcm-provider.js:45-55`) replaces `cur.high` (`cur.low`) with `cur.close` when the open moves and `cur.high === cur.open` (`cur.low === cur.open`). 210 of 50,000 random pure cases (0.42%) fail this way, on high and low alike. Open, close and volume never failed, and close always equals the last bid
+    - _Requirements: 1.6, 2.7_
+  - [x] 2.6 Vela cache and backfill exploration test E4 (Vela part)
+    - With `vela-patch.mjs`, extract `BarStore` from the chunk patched with the current `vela-patches/*.mjs` modules. Install a test `globalThis.__ncSeriesGap` that answers with `isEraJump` for `fxcm|` keys, merge the XAUUSD 15m eras under `fxcm|XAUUSD|15`, then run the `CachingDataFeed.loadRange` cache-hit path (`chunk-P5CV6FJE.js:1103-1118`)
+    - Run the patched `backfillHistory` from `vela-patches/series-guard.mjs` on a fake orchestrator whose loader returns the old era after a skip cursor past a 20-trading-day hole
+    - Assert one era in the store and no `setBarSeries` call with an era jump
+    - Expected counterexamples: the store holds both eras; the cache serves the joined series; `setBarSeries` receives a holed series
+    - _Requirements: 1.4, 2.5_
+  - [x] 2.7 Replay forward exploration test E7
+    - Bind the patched `replayLoadForward` and the step pairs from `vela-patches/replay.mjs` (today `build.mjs:1878`, `:1882`, `:1890`) to `createFakeReplayController`, with a queue of 900 bars and one empty forward chunk far from the live edge
+    - Assert `replayForwardExhausted === false` after the empty chunk, and that draining the queue does not call `endReplay('finished')`
+    - Expected counterexample: `replayForwardExhausted === true`, and the drained queue ends Replay as finished
+    - _Requirements: 1.7, 2.8_
+  - [x] 2.8 Provider phase, forward probe and Replay exit exploration tests E8a, E8b and E8c
+    - E8a: in `createFxcmHarness()`, send bars calls with `to > 0` and with `anchor: 'from'` that return `{phase: 'timeout'}` and `{phase: 'offline'}`. Assert that the provider phase, the statusline state (`fxcm-provider.js:677`) and the next poll delay stay as they were (the phase is set at `:1426`, `:1556`, `:1576`)
+    - E8b: call `loadHistory(page, args, {anchor: 'from', from, limit})`, which runs the internal `loadForwardHistory` (`fxcm-feed.mjs:367-420`), over mocked pages with a hole after `from`. Assert `phase: 'ready'` with the connected prefix
+    - E8c (clause 1.15, not in the design's E8 row): run the user exit in `tv-replay.js:720-818` in vm, as in `tv-replay.test.mjs`, with `replayForwardExhausted = true`, a tape whose last bar is days before the live edge, and a `feed.loadRange` spy. Assert one live-tail fetch and one `setBarSeries` call with the live bars
+    - Expected counterexamples: E8a, the phase becomes `timeout` or `offline`, the statusline reads "Feed offline" and the next poll waits about 3.5 s; E8b, `{phase: 'timeout', bars: []}`; E8c, no tail fetch, and `setBarSeries` receives the replay tape because `needTail` is false (`:752-754`)
+    - _Requirements: 1.8, 1.15, 2.9, 2.17_
+  - [x] 2.9 Lower-timeframe switch exploration test E9
+    - Bind the patched `canChangeReplayResolution` from `vela-patches/replay.mjs` (today `build.mjs:1878`) to the fake controller on 4H, with a loader that returns 38 15m bars two years before the cut
+    - Assert that it returns false and emits `replay:tf-unavailable`
+    - Expected counterexample: it returns true and emits nothing
+    - _Requirements: 1.9, 2.10_
+  - [x] 2.10 Replay anchor exploration test E10
+    - Load `tv-replay.js` in vm. Switch 1W → 4H → 1W without a step. Make one 1M cut in January and one in February with D revealed
+    - Assert that `anchorEnd` is unchanged after the round trip, that the W bar stays whole, that the January cut reveals D through January 31 and that the February cut reveals no March bar
+    - Also switch 15m → 5m → 1m → 15m. This intraday-only sequence may pass
+    - Expected counterexamples: `anchorEnd` moves from Saturday 17:00 New York to Friday 17:00 New York and the W bar turns partial (`:398-401`); D bars end on January 30; March 1–2 appear (`time + tfMs` with M = 30 days, `:20`)
+    - _Requirements: 1.16, 2.11_
+  - [x] 2.11 Watchlist exploration test E11
+    - Use the layout model from 1.7 on today's classes at 250 px, 272 px and 304 px for XAUUSD·FXCM and USOIL·FXCM
+    - If the running app's WebView can be inspected, measure the sidebar and cell widths in the screenshot state with `getBoundingClientRect()` and add that width as a case; otherwise ask the user for the sidebar width in the screenshots. Do not install or modify the app
+    - Assert that the ticker gets its full text width whenever the tag is visible
+    - Expected counterexample: the ticker gets 1.3 px at 250 px while the FXCM tag keeps about 34.7 px
+    - _Requirements: 1.10, 2.12_
+  - [x] 2.12 Sync listener exploration tests E12 and E13
+    - E12, static part: in `market-chart.js`, the listener removal (`:1265-1267`) comes after `new VelaWorkspace(` (`:1228`), and the listener calls `setGlobalSyncEnabled(false)` (`:1270`)
+    - E12, behavior part: with `sync-env.mjs` and Global Sync on, feed `{active: false, source: 'restore'}` to the listener (the policy listener from `chart/drawings-sync-policy.js` when it exists, else a vm copy of `market-chart.js:1268-1273`). Assert that the master key stays `'1'`
+    - E13: model a restore `{active: false}` followed by the sync-all `sync.set('drawings', true)` (`:1261-1264`). Assert that the master key ends at the user's last choice, `'1'`
+    - Expected counterexamples: removal follows construction; the master key becomes `'0'` and stays `'0'`
+    - _Requirements: 1.11, 1.12, 2.13, 2.14_
+  - [x] 2.13 Pill and boot exploration tests E14 and E15
+    - E14: compute the label with `syncPillState` from `chart/sync-status.js` when it exists, else with today's expression from `TerminalQuickBar.tsx:137`, for Global Sync off, layout sync on and cloud `Cloud synced`. Assert that the label is not `Sync off`
+    - E15: call `importGlobalSync` with master `'0'`, `nc_w2_enable_all_sync_v1 = '1'`, no repair marker and no user record. Assert that `isGlobalSyncEnabled()` is true and that the marker is written
+    - Expected counterexamples: `Sync off`; `isGlobalSyncEnabled()` is false (`global-sync.js:45`)
+    - _Requirements: 1.13, 1.14, 2.15, 2.16_
+  - [x] 2.14 Run the exploration tests on the unfixed code and record the results
+    - Run `node --test desktop/tests/p0-exploration.test.mjs`
+    - **EXPECTED OUTCOME**: E1–E5, the FXCM parts of E6, E7, E8a–E8c, E9, E11–E15 and the 1W and M parts of E10 FAIL. Only the cTrader part of E6 and the intraday-only part of E10 may pass
+    - Write the observed counterexamples into the file's comment header and compare them with design Hypothesized Root Cause 1–14. If a counterexample refutes a hypothesis, stop and ask the user
+    - _Requirements: 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 1.10, 1.11, 1.12, 1.13, 1.14, 1.15, 1.16_
+
+- [x] 3. Write the preservation property tests (BEFORE any fix)
+  - **IMPORTANT**: follow the observation-first method. Run the unfixed code on inputs where the bug condition does not hold, record the outputs, then write properties that assert them. These tests must PASS on the unfixed code
+  - All tests go in `desktop/tests/p0-preserve.test.mjs`. The design's file list puts Properties 14–16 in the layer test files; they are collected here so that they exist before any fix
+  - [x] 3.1 Write the preservation property test for connected history
+    - **Property 14: Preservation** - Connected history is served, stored and drawn as before
+    - **Validates: Requirements 3.1, 3.2, 3.4**
+    - Observe first: on the unfixed code, run connected series (every adjacent gap connected, or suspect on the Mac side; all closure shapes; the BTCUSD weekend price gap 45963.6 → 46356.3) through the staged `getBars`, `liveServeMode` (the live decision table, `to = 0`), `history-reader.page`, `ranges.put`/`read`/`readForward`, `history-store.read`, `loadHistory` and the forward path of `loadHistory` (`anchor: 'from'`)
+    - Assert that today's module output deep-equals the `p0-legacy.mjs` copy, and assert the observed invariants: served OHLCV equals stored OHLCV, closures stay adjacent with no extra `page` call, and the live serve mode is unchanged
+    - Once `getConnectedBars` exists, its `bars` are compared with the legacy `getBars` output
+  - [x] 3.2 Write the preservation property test for storage and the response format
+    - **Property 14: Preservation** - Connected history is served, stored and drawn as before (storage and response format)
+    - **Validates: Requirements 3.3, 3.6**
+    - `putBars` keeps every row (row counts per symbol and timeframe before and after); the `bars` and `meta` DDL text in `candle-db.mjs` equals the legacy copy; a response built for a connected read has exactly the keys `phase`, `count` and `bars`
+  - [x] 3.3 Write the preservation property test for non-FXCM keys
+    - **Property 14: Preservation** - Connected history is served, stored and drawn as before (non-FXCM keys)
+    - **Validates: Requirements 3.8**
+    - For any pages and any key that does not start with `fxcm|` (`ctrader|`, `binance|`, India provider names), `BarStore.merge` from the chunk patched with the current modules deep-equals the vendored `BarStore.merge`, with no hook and with a `__ncSeriesGap` hook that returns `undefined` for these keys
+  - [x] 3.4 Write the preservation property test for Replay on connected history
+    - **Property 15: Preservation** - Replay on connected history and live streaming are unchanged
+    - **Validates: Requirements 3.5, 3.7, 3.8**
+    - Observe the unfixed Replay start, step, autoplay and exit on one connected timeframe, and switches to a timeframe whose bars connect to the cut, through the fake controller and `tv-replay.js` in vm. Assert the same cut, queue, revealed bars and events as the legacy copies
+    - With `fxcm-harness.mjs`, assert that live patches, confirmations and heals during Replay leave the replay series untouched
+  - [x] 3.5 Write the preservation property test for watchlist interactions
+    - **Property 16: Preservation** - Watchlist interactions and explicit sync toggles are unchanged (watchlist)
+    - **Validates: Requirements 3.9**
+    - Static checks on `WatchlistPanel.tsx`: the row click, Enter and Space handlers, flag cycling, the hover remove button, the context menu, column sorting, the active highlight and the price, Chg% and up/down color expressions are present
+    - For generated quotes, today's formatting functions give the same price and Chg% strings and colors as the legacy copy
+    - A fake row built from today's markup answers `button[data-flag] + span` (`symbol-icons.js:912-918`) with the logo span
+  - [x] 3.6 Write the preservation property test for explicit sync toggles
+    - **Property 16: Preservation** - Watchlist interactions and explicit sync toggles are unchanged (sync)
+    - **Validates: Requirements 3.10**
+    - With `sync-env.mjs`, for any sequence of explicit toggles: `setGlobalSyncEnabled(x, true)` writes the master key `'1'` or `'0'`, and a `storage` event applies it in a second window; a user layout toggle writes `noobchart_drawings_sync_off_v1`
+    - A static search confirms that `nc_w2_global_drawings_v1`, `nc_w2_drawing_tombstones_v1` and `w2-drawing-upload-at` keep their names and value formats
+  - [x] 3.7 Add the static guards and confirm the existing suites
+    - The existing suites `fxcm-sync-exploration`, `fxcm-sync-fix`, `fxcm-sync-preserve`, `fxcm-tick-stream`, `fxcm-provider-live-bars`, `tv-replay`, `drawing-sync`, `sync-guard`, `symbol-icons` and `ctrader-gaps` pass
+    - Add static tests: `git diff --quiet chart/scroll-physics.js` succeeds and the file's SHA-256 equals `LOCKED_SCROLL_PHYSICS_SHA256` (`build.mjs:4`); no file under `desktop/tests/` reads `azure.key` or `FEED_KEY`
+    - _Requirements: 3.5, 3.7, 3.8, 3.11, 3.12_
+  - [x] 3.8 Run the preservation tests on the unfixed code
+    - Run `node --test desktop/tests/p0-preserve.test.mjs`
+    - **EXPECTED OUTCOME**: every test passes. A failure means the test does not describe today's behavior, so fix the test, not the code
+    - _Requirements: 3.14_
+
+- [x] 4. Checkpoint: exploration tests fail, preservation tests pass
+  - Run `npm run build`, then `node --test desktop/tests/*.test.mjs`. The 227 existing tests, the helper self-test and every preservation test pass; only the exploration tests listed in 2.14 fail
+  - Record the baselines on the unfixed code: `npm run lint` (expected 0 errors and 7 warnings) and `npm run typecheck` (expected clean). Report any difference
+  - Ask the user if a counterexample does not match bugfix.md before any code changes
+  - _Requirements: 3.14_
+
+- [x] 5. Fix the shared gap rule in `desktop/fxcm/canonical-bars.mjs`
+  - [x] 5.1 Add `GAP_THRESHOLDS`, `missingTradingUnits` and `classifyBarGap`
+    - `GAP_THRESHOLDS`, frozen: intraday and D `{suspect: 2, hole: 10}`, W `{suspect: 1, hole: 2}`, M `{suspect: 1, hole: 6}` (design D1)
+    - `missingTradingUnits(prevMs, nextMs, tf, symbol = '')`, D and intraday (native and numeric custom minutes): count the New York trading-day indexes strictly between `nyTradingDayIndex(prev)` and `nyTradingDayIndex(next)` that are trading days. For `isCryptoSymbol` every day counts; for all other symbols, equity CFDs included, Monday to Friday counts unless `isGlobalFxHolidayDay`. Use a closed form over whole weeks plus the two partial weeks, then subtract holidays year by year, so a 17-year hole costs O(years)
+    - W: `max(0, nyTradingWeekIndex(next) − nyTradingWeekIndex(prev) − 1)`. M: the same with `nyTradingMonthIndex`
+    - `classifyBarGap(prevMs, nextMs, tf, symbol = '')` returns `connected`, `suspect` or `hole`, and returns `connected` when `next <= prev` or a time is not finite
+    - Export `isGlobalFxHolidayDay` with no behavior change. Leave `hasMissingTradingGap`, `missedWeekdayTradingMs`, `canonicalizeBars` and the heal helpers unchanged
+    - _Bug_Condition: C5 (`gapCheck`) in design_
+    - _Expected_Behavior: `expectedBehavior` 'gapCheck' — `classifyBarGap` returns `hole`_
+    - _Preservation: closures stay connected; the live-tail heal is unchanged_
+    - _Requirements: 1.5, 2.6, 3.2, 3.5_
+  - [x] 5.2 Add `splitAtHoles`, `connectedSuffix`, `connectedPrefix` and `fxcmPeriodEnd`
+    - Implement them as in design section 1: `connectedSuffix(rows, {end, tf, symbol})` returns `{rows, end, gap}` with `gap = {gapFrom, gapBefore, cls}`; `connectedPrefix(rows, {from, tf, symbol})` returns `{rows, gapAfter}`; `fxcmPeriodEnd(time, tf)` wraps the private `nextNyBucketStart` for 120, 240, D, W and M and uses `fxcmBucketTime + tfStepMs` otherwise
+    - _Requirements: 1.16, 2.3, 2.4, 2.5, 2.11_
+  - [x] 5.3 Write unit tests for gap shapes and thresholds
+    - In `desktop/tests/p0-history-gaps.test.mjs`: the Easter, Christmas, Lunar New Year, September 2001, crypto weekend and equity overnight shapes; every threshold edge (1/2 and 9/10 trading days, 0/1/2 weeks, 0/1/5/6 months); the 17-year XAUUSD hole classified in under 1 ms; `connectedSuffix` and `connectedPrefix` on the era fixtures; `fxcmPeriodEnd` on M (calendar months) and on 4H across the New York DST switch
+    - _Requirements: 2.6, 3.2_
+  - [x] 5.4 Write the property test for gap classification
+    - **Property 1: Bug Condition** - Session-aware gap classification
+    - **Validates: Requirements 2.6, 3.2**
+    - In `desktop/tests/p0-history-gaps.test.mjs`: the class matches the D1 table for `missingTradingUnits`; it never decreases as `next` moves later; a scheduled closure of up to 4 trading days is never `hole`. The WebView parity half is task 11.2
+
+- [x] 6. Checkpoint: shared gap rule
+  - Run `node --test desktop/tests/*.test.mjs` (no build needed, only `desktop/` changed). E5 now passes. Property 1, the 5.3 tests, the preservation tests and the existing tests pass. The other exploration tests still fail as recorded in 2.14
+  - _Requirements: 3.14_
+
+- [x] 7. Fix the Azure candle store and API server
+  - [x] 7.1 Add the connected-run helpers to `azure-fxcm/candle-db.mjs`
+    - `connectedRunDesc(rowsDesc, {to, tf, symbol, cut, verdictOf})` returns `{run, gap}` as in design section 2, and checks the cursor connection to `to + 1` first
+    - `historicalServePlan({runCount, need, gap, verdict, ready, fills})` implements the decision table of section 2
+    - `createGapVerdicts({max: 2048, ttlMs: 6 * 3_600_000, now})` is a memory-only LRU of `closure`, `nodata` and `seam` verdicts, keyed `symbol|tf|prevTime|nextTime`, with `get`, `set` and `delete`; `seam` shares the size limit and TTL, and a later `set` on a pair replaces its verdict (design section 2)
+    - `connectedRunDesc` breaks at any pair whose verdict is `seam`, whatever its gap class, including the cursor check `(rowsDesc[0].time, to + 1)`, and reports it as `gap.cls === 'seam'`
+    - `historicalServePlan` checks an open seam before `db`: `fill` at `gap.nextTime − 1` while `ready` and `fills < 2`, else `answer` with `pending: true` and no gap fields
+    - The new db method `getConnectedBars(symbol, tf, to, limit, {cut, verdictOf})` runs the unchanged `getBars` (`:354-379`, forming-bar merge and `reanchorProvisional` included), then `connectedRunDesc`
+    - Keep `liveServeMode` (`:130`), `putBars` and the DDL unchanged
+    - _Bug_Condition: C1, C2 in design_
+    - _Expected_Behavior: `expectedBehavior` 'serverHistRead', 'serverServeMode'_
+    - _Preservation: stored rows and the schema unchanged (3.3)_
+    - _Requirements: 1.1, 1.2, 2.1, 2.2, 3.3_
+  - [x] 7.2 Add the historical serve loop as a testable function
+    - Export `serveHistorical({db, verdicts, fetchRawResult, ready}, {symbol, tf, to, need})` from `candle-db.mjs`. It holds the loop of design section 3: fill at the plan cursor with `min(1200, max(300, need − run.length))` bars, at most 2 fills, re-read after each fill, record `closure` for a completed empty suspect fill and `nodata` for a completed empty hole fill, and set `pending: true` when a fill did not complete. It returns `{bars, meta}`
+    - Open-seam rule (design section 3): after a completed fill that returned a full page (`rows.length === requested`) whose oldest row is newer than the next older stored row (one-row read at `oldest − 1`), record a `seam` verdict for `(prev.time, oldest)` whatever its gap class, delete the seam the fill started from, and record no `closure` or `nodata` for it
+    - A completed short fill (`rows.length < requested`), a fill that reaches the stored row (`oldest <= prev.time`) or a fill with no older stored row deletes the seam it started from; `closure` and `nodata` are then recorded for a remaining suspect or hole gap as before. An incomplete fill keeps the seam
+    - Within one request an open seam is filled next (cursor = oldest filled row − 1) within the 2-fill limit; when the limit is reached with the seam still open, serve the connected run up to the seam with `pending: true` and no gap fields
+    - Keep the fill size `min(1200, max(300, need − run.length))`, the 2-fill limit, the response format and the live path unchanged
+    - Reason: the design puts this loop in `server.mjs` `loadBars`, which tests cannot import, while `candle-db.mjs` is already staged and deployed
+    - _Requirements: 2.1, 2.2, 3.6_
+  - [x] 7.3 Add `fetchRawResult` to `azure-fxcm/server.mjs`
+    - `fetchRawResult(ticker, tf, to, maxBars)` resolves `{rows, complete}`. `complete` is true only when the ingestor sent `end` (`finishReq(id, true)`); a full queue (64 entries, `:131`), the 18 s timeout (`:122`) and a non-ready ingestor give `complete: false`
+    - `fetchRaw` (`:108`) becomes `fetchRawResult(...).then(r => r.rows)`, so `calRemote` and the refresh path keep their behavior
+    - Wrap `finishReq`, `drainQueue`, `fetchRaw` and `fetchRawResult` in `// nc:raw-queue:start` and `// nc:raw-queue:end` comments, so a test can load that block in vm
+    - _Requirements: 2.2, 3.4_
+  - [x] 7.4 Route `loadBars` through the connected read
+    - `loadBars` (`server.mjs:149-245`) returns `{bars, meta}`
+    - Live (`to = 0`): `getConnectedBars(…, {cut: 'hole'})`; `liveServeMode` gets the connected count; the modes, `bgRefreshAllowed` and `refreshRemote` are unchanged; `meta` gets `gapBefore` and `gapFrom` when a hole cut the window
+    - Historical (`to > 0`): `serveHistorical` with `cut: 'suspect'`. For 2m and 3m it runs on the 1m base rows before aggregation
+    - The HTTP body is `{phase, count, bars, ...meta}`, with meta keys only when set. `respCache` (`:382`, `:480-495`) stores only responses that have bars and no `pending`. `scheduleWarm` reads `.bars`
+    - No change to auth, rate limits, the SSE stream, the URL format or the ingestor
+    - _Requirements: 2.1, 2.2, 3.4, 3.6_
+  - [x] 7.5 Write the property test for the server read
+    - **Property 2: Bug Condition** - Server serves connected history, fills gaps and marks holes
+    - **Validates: Requirements 2.1, 2.2, 3.3, 3.6**
+    - In `desktop/tests/p0-history-gaps.test.mjs`: a staged candle store with generated eras, suspect gaps and holes, and a fake `fetchRawResult` backed by a generated FXCM series that has or lacks bars in each gap and can report `complete: false`. Through `serveHistorical`, assert every clause of Property 2, including at most 2 FXCM calls, each at the gap cursor or the open-seam cursor, and no served row at or before `gapFrom`
+    - Generate holes larger than one fill (1,201 to 6,000 missing bars, FXCM holding all, part or none of them). Page repeatedly with `to` = the oldest bar of the previous answer − 1 and one shared verdict cache, and assert eventual completeness: every FXCM bar in the former hole is served within `ceil(missing / (2 × fillSize)) + 1` requests when every fill completes; no answer joins rows across an open seam; each answer is connected through the part of the hole it covers, carries gap fields for a range FXCM lacks, or is `pending: true` while a seam is open
+  - [x] 7.6 Write unit tests for the server helpers
+    - The `connectedRunDesc` and `historicalServePlan` decision tables; the `createGapVerdicts` size limit (2048) and TTL (6 h) with a fake clock
+    - Seam cases: a completed full-page fill whose oldest row is newer than the next older stored row records a `seam` verdict; a completed short fill deletes it; a fill that reaches the stored row deletes it; an incomplete fill keeps it; a `seam` verdict breaks the run on a `connected` pair (1 missing trading day) and at the cursor check; with 2 fills used and the seam still open the answer is the run up to the seam with `pending: true` and no gap fields; `seam` entries count toward the 2048 limit and expire after 6 h
+    - `fetchRawResult`: load the `nc:raw-queue` block of `server.mjs` in vm with a fake child (a `stdin.write` recorder) and fake `db`, `quotes`, `symbols` and `canonicalizeBars`. Assert `complete: true` on `end`, and `complete: false` on the 18 s timeout, on a full queue and when the ingestor is not ready
+    - _Requirements: 2.2, 3.12_
+  - [x] 7.7 Create `azure-fxcm/gap-report.mjs`
+    - CLI: `node gap-report.mjs --db <copy.db> [--symbols XAUUSD,USOIL] [--tfs 15,60,D]`. It opens the database with `new DatabaseSync(path, {readOnly: true})` and never writes
+    - For each symbol and timeframe it prints the row count, era count, holes, suspect gaps, the largest hole (dates only) and what `getConnectedBars` serves at the newest cursor and at one cursor inside each hole
+    - It prints no secrets or environment variables, and `main()` is guarded so that importing the module does not run the CLI
+    - _Requirements: 3.3, 3.12, 3.13_
+  - [x] 7.8 Write tests for `gap-report.mjs`
+    - Stage it with `stageServer()` next to a temp database file that holds XAUUSD and USOIL eras. Assert correct counts, an unchanged file size, mtime and SHA-256 after the run, and no `process.env` value in the output
+    - _Requirements: 3.3, 3.12_
+
+- [x] 8. Checkpoint: server
+  - Run `node --test desktop/tests/*.test.mjs`. E1 and E2 now pass. Property 2, the server unit tests, the `gap-report` tests, `fxcm-candle-db`, `fxcm-sync-*` and the preservation tests pass
+  - _Requirements: 3.14_
+
+- [x] 9. Fix the Mac engine history and add the loopback diagnostic
+  - [x] 9.1 Split pages at holes in `desktop/fxcm/ranges.mjs`
+    - `ranges.put(key, rows, end, at, {tf, symbol})` (`ranges.mjs:10-24`) splits the rows with `splitAtHoles`. The newest era keeps `end` when it connects to `end + 1`, else its `end` is its last bar. Older eras are stored as separate pages that end at their own last bar. `tf` and `symbol` come from the `SYMBOL|TF` key when they are not passed
+    - _Bug_Condition: C3 (`engineStore`)_
+    - _Requirements: 1.3, 2.3_
+  - [x] 9.2 Cut snapshots on read in `desktop/fxcm/history-store.mjs`
+    - `read(k)` (`:16-33`) applies `connectedSuffix(rows, {end: d.end, tf, symbol})` after the existing validation and `canonicalizeBars`, and returns the cut rows with the lowered `end` when needed. No file-prefix bump
+    - _Bug_Condition: C3 (`engineRead`)_
+    - _Requirements: 1.3, 2.4_
+  - [x] 9.3 Add markers and page cuts in `desktop/fxcm/history-reader.mjs`
+    - Add a `markers` map from `SYMBOL|TF` to `{gapFrom, gapBefore, until}`: at most 256 entries, 10-minute TTL, memory only, cleared by `close()`
+    - In `page(p)` for `op: 'bars'`, as in design section 7:
+      - A to-anchored cursor inside a live marker gets `{phase: 'ready', bars: [], noData: true, gapBefore, gapFrom}` with no remote call
+      - Server gap fields set a marker
+      - Historical to-anchored responses go through `connectedSuffix(rows, {end: to})` (`:63`)
+      - Forward probes (`p.dir === 'forward'`) are returned uncut, stored through the era-splitting `ranges.put`, and write a `|back` snapshot (`:82`) only for the connected newest era
+      - Live responses are cut before `settledPrefix`, `ranges.put`, `latest` and `store.save` (`:61-62`)
+      - The RAM stitch (`:86-90`) runs `connectedSuffix` on the joined rows; `lookAhead` is skipped while a marker covers its cursor; `ensureLoaded` (`:13-24`) replays only cut snapshots
+    - _Requirements: 1.3, 2.3, 2.4_
+  - [x] 9.4 Stop paging at holes in `loadHistory` (`desktop/fxcm-feed.mjs:424`)
+    - Join an older page only when `classifyBarGap(rows.at(-1).time, bars[0].time)` is not `hole` (`:542`). Merge the parallel `p2` page only when it overlaps or touches `rows[0]` and connects
+    - Stop paging on a page with `noData` and `gapBefore`, or on a page that does not connect. Return `gapBefore` and `gapFrom` when the series stops at a hole, and `noData` when the cut leaves nothing
+    - `recentCharts` (`:282`) keeps caching to-anchored `noData` answers in `emptyHist`
+    - _Bug_Condition: C4 (`chartJoin`, engine join)_
+    - _Requirements: 1.4, 2.3, 2.5_
+  - [x] 9.5 Return the connected prefix from `loadForwardHistory` (`desktop/fxcm-feed.mjs:367-420`)
+    - Send probes with `dir: 'forward'`. Once rows at or after `from` exist and the page proves there is no bar in `[from, rows[0].time)`, apply `connectedPrefix`
+    - At a hole, return at once with `{phase: 'ready', bars: prefix.slice(0, limit), noData: prefix.length === 0, gapAfter}`. Keep the rewind and stride logic for closures. Return `timeout` only for a deadline without a definite answer
+    - Pass the server's `pending` answers through and never cache them as `noData`
+    - _Bug_Condition: C8 (forward probe part)_
+    - _Requirements: 1.8, 2.3, 2.9_
+  - [x] 9.6 Write the property test for the engine cut
+    - **Property 3: Bug Condition** - Mac engine cuts every page and snapshot it merges or stores
+    - **Validates: Requirements 2.3, 2.4**
+    - In `desktop/tests/p0-history-gaps.test.mjs`: generated rows with eras, and a mocked remote that behaves like today's unfixed VPS (old-era rows for cursors in the hole) or like the fixed VPS (gap fields). Assert every clause of Property 3
+  - [x] 9.7 Write unit tests for engine markers
+    - A marker expires after 10 minutes on a fake clock; `close()` clears markers; markers never reach `store.save` or disk (check the temp-dir listing); a cursor at or before `gapFrom` still returns the older era (Replay date jump)
+    - _Requirements: 2.3, 3.13_
+  - [x] 9.8 Create `desktop/fxcm/gap-scan.mjs`
+    - `createGapScan({query, page, quote, now})` scans at most 12 symbols × 12 timeframes. For each series it reads the served live window through `query` and up to 3 raw historical pages through `page` (before the engine cut), one request at a time on the background queue (`prefetch: true`)
+    - Each series result holds summaries only: bar count, first and last time, largest gap and its class, hole and suspect counts on the served and the raw side, the count of server `noData` answers, last close, latest bid and `closeEqualsBid`. No bars, URLs or keys
+    - `createDiagHandler({scan, now, tfMinutes, tickerRe})` returns `handle({method, headers, url})`, which answers `{status, body}`: GET only; reject any request with an `Origin` header and any `Sec-Fetch-Site` other than absent or `none`; validate `symbols`, `tfs` and `depth=1..3`; start at most one scan per 10 s and run one at a time; answer `{ok, state, progress, results}`; no CORS headers
+    - _Requirements: 1.6, 2.7, 3.12_
+  - [x] 9.9 Wire `GET /fxcm-diag` into the engine and the app bundle
+    - In `desktop/mac-engine.mjs`, add the route next to `/fxcm-status` (`:370`), behind the same `isAllowedHost` check (`:38`, `:346`). It uses the engine's in-memory feed and never reads `azure.key`
+    - Add `gap-scan` to the `desktop/fxcm/*.mjs` copy list in `desktop/build-mac-app.sh:28`
+    - _Requirements: 3.12_
+  - [x] 9.10 Write unit tests for the diagnostic
+    - In `desktop/tests/p0-fxcm-diag.test.mjs`, with a mocked feed and no engine process: `Origin` rejection, `Sec-Fetch-Site: cross-site` rejection, non-GET rejection, the 10 s start limit, parameter bounds (13 symbols refused), the scan bound, and a response without bar arrays, URLs or key-shaped strings
+    - Static checks: the route comes after the `isAllowedHost` check in `mac-engine.mjs`, and neither `gap-scan.mjs` nor the route references `azure.key`
+    - _Requirements: 3.12_
+
+- [x] 10. Checkpoint: Mac engine
+  - Run `node --test desktop/tests/*.test.mjs`. E3, the engine part of E4 (2.3) and E8b now pass. Property 3, the marker and diagnostic tests, `fxcm`, `fxcm-ranges`, `fxcm-cache`, `fxcm-tick-stream`, `mac-engine` and the preservation tests pass
+  - Run `bash -n desktop/build-mac-app.sh`
+  - _Requirements: 3.14_
+
+- [x] 11. Fix the WebView FXCM provider in `desktop/macos/fxcm-provider.js`
+  - [x] 11.1 Add the gap rule copies to `window.__ncFxcmPure`
+    - Add pure `missingTradingUnits`, `classifyBarGap` and `fxcmPeriodEnd`, built on the provider's `nyTradingMs`, `isEquityTicker` and `isCryptoTicker`, to the frozen `window.__ncFxcmPure` object
+    - _Requirements: 2.6_
+  - [x] 11.2 Write the parity property test
+    - **Property 1: Bug Condition** - Session-aware gap classification (WebView parity)
+    - **Validates: Requirements 2.6, 3.2**
+    - In `desktop/tests/p0-history-gaps.test.mjs`, through `fxcm-harness.mjs`: for generated times, timeframes and symbol classes, `window.__ncFxcmPure.classifyBarGap`, `missingTradingUnits` and `fxcmPeriodEnd` return the same values as `canonical-bars.mjs`
+  - [x] 11.3 Scope request phases with `notePhase(res, scoped)`
+    - Replace the three `if(res?.phase&&res.phase!=='ready'){phase=res.phase;attach();}` sites (`:1426`, `:1556`, `:1576`) with `notePhase(res, scoped)`, where `scoped = toNum > 0 || anchor === 'from'`
+    - A scoped result never changes `phase`. A live result sets it only for `unpaired`, `offline`, `keychain-error`, `session-failed`, `launch-failed`, `connecting` and `loading`
+    - _Bug_Condition: C8 (`replayRequest`)_
+    - _Expected_Behavior: provider phase, statusline and poll delay unchanged_
+    - _Requirements: 1.8, 2.9_
+  - [x] 11.4 Write the property test for scoped phases
+    - **Property 7: Bug Condition** - Replay request results never change the provider phase
+    - **Validates: Requirements 2.9**
+    - In `desktop/tests/p0-replay.test.mjs` with `fxcm-harness.mjs`, for native and custom timeframes and any result phase: the phase, the statusline state, bar fallback and the next poll delay stay unchanged for scoped requests, and live requests still set the listed phases
+  - [x] 11.5 Record gap marks
+    - Add a map from `symbol:tf` to `{gapFrom, gapBefore, gapAfter, at}` with a 10-minute TTL, filled from the gap fields of to-anchored and from-anchored results
+    - `noDataMemo` (`:128`, `:1403-1407`, `:1464-1467`) also records from-anchored `noData` answers, keyed with the anchor
+    - _Requirements: 2.5, 2.8_
+  - [x] 11.6 Install the series hooks
+    - Install `__ncSeriesGap(key, a, b)`, `__ncSeriesForwardEnd(key, after)` and `__ncSeriesBarEnd(key, time)` as in design section 10, once per window. They answer only `fxcm|` keys (custom specs by their unit) and chain to an earlier definition for other keys, else return `undefined`
+    - _Requirements: 1.16, 2.5, 2.8, 2.10, 2.11, 3.8_
+  - [x] 11.7 Write unit tests for the hooks
+    - In `desktop/tests/p0-replay.test.mjs`: `undefined` for `ctrader|`, `binance|` and India keys; chaining to an earlier hook; custom specs (minutes as intraday, D, W and MO multiples as D, W and M); `live-edge` at or past the newest `heads` bar; `hole` with `resumeAt` from a gap mark; `__ncSeriesBarEnd` equal to `fxcmPeriodEnd`
+    - _Requirements: 1.16, 2.8, 2.11, 3.8_
+  - [x] 11.8 Keep streamed bids in the forming candle's high and low
+    - In `desktop/macos/fxcm-provider.js`, record the highest and lowest bid streamed into each forming bucket, separately from the provisional open, as in design section 10: a private map from the subscription key to `{time, high, low}`. `push()` starts the entry at the native rollover (`:1323`, followed by `reconcile()`) and at the custom `startLiveBar` (`:1300`, followed by `reconcileCustom()`), and every same-bucket tick widens it. Ignore an entry whose `time` differs from the head, and drop it with the subscription
+    - Bar objects get no new field: the pure suites deep-equal the bar shape (`fxcm-provider-pure.test.mjs:46-49`, `:77-84`) and `pureSameBar` compares every key. Keep the same-bucket bar expression in `push()` (`:1322`) verbatim, because E6 asserts its text (`p0-exploration.test.mjs:699`, `:1108`); update the range in a separate statement
+    - `reconcileLiveBar(cur, latest, closedPrev, step, opts)` (`:45-55`) takes an optional `opts.streamed = {high, low}`. When it adopts the official open (the open moves): with `opts.streamed`, `high = max(open, cur.close, latest.high, streamed.high)` and `low = min(open, cur.close, latest.low, streamed.low)`, so an extreme that only the provisional open set is still dropped; without it, keep `cur.high` and `cur.low` instead of replacing them with `cur.close`. Close stays `cur.close` (the latest bid) and volume stays the larger volume. When the open does not move, today's rule applies
+    - `reconcile()` (`:1141`) and `reconcileCustom()` (`:1175`) pass the entry as `streamed` when its `time` equals `cur.time`
+    - Do not change `chooseLiveOpen`, provisional-bar handling, monotonic live candles or the 2H/4H New York 17:00 grid. If a pure helper is added to `window.__ncFxcmPure`, update the exported-name list asserted at `fxcm-provider-pure.test.mjs:23` in this task
+    - _Bug_Condition: C6 (liveUpdate, reconcile)_
+    - _Expected_Behavior: high and low cover every streamed bid; open moves only to the official open; volume never falls; close = latest bid_
+    - _Preservation: fxcm-candle-sync-lag guarantees (3.5); fxcm-provider-pure and fxcm-provider-live-bars tests pass_
+    - _Requirements: 1.6, 2.7, 3.5_
+  - [x] 11.9 Write the property test for live candles
+    - **Property 5: Bug Condition** - Live candle invariants on every broker with a pure live path
+    - **Validates: Requirements 2.7, 3.5**
+    - In `desktop/tests/p0-live-candle.test.mjs`: the FXCM `startLiveBar`, tick rule and `reconcileLiveBar` (official and provisional bars) through the harness, and the cTrader `createBarSubscription` (exported in 1.4) with a fake tick hub. The forming open stays fixed except when an official FXCM open replaces it, high and low cover every price, volume never falls, and close equals the last price (the bid on FXCM)
+
+- [x] 12. Checkpoint: provider
+  - Run `node --test desktop/tests/*.test.mjs`. E8a and E6 now pass. Property 1 (parity), Property 5, Property 7, the hook tests, `fxcm-provider-pure`, `fxcm-provider-live-bars`, `fxcm-sync-*` and the preservation tests pass
+  - _Requirements: 3.14_
+
+- [x] 13. Fix the Vela patches in `vela-patches/` and `build.mjs`
+  - [x] 13.1 Keep one era per series in `vela-patches/series-guard.mjs`
+    - Inject `ncSeriesKeyOf(market)` (through the chunk's own `cacheKey`), `ncGap(key, a, b)` and `ncKeepIncomingEra(key, merged, incoming)` next to `function symbolOf(key)` in chunk-P5CV6FJE
+    - `BarStore.merge` (`chunk-P5CV6FJE.js:714-722`) keeps the era that holds the newest incoming bar and resets `coveredFrom` to that era's first bar when it drops an era
+    - In the backfill pair, a hole between `head.at(-1)` and `oldest` calls `completeHistory("genesis")` without joining. `replayLoadMore` (in `replay.mjs`) returns `{genesis: true}` on a hole. `mergeHistoryIntoReplay` (`:27044-27057`) skips a side that does not connect
+    - Without the hook, every patched path behaves like the vendored code
+    - _Bug_Condition: C4 (`chartJoin`, Vela joins)_
+    - _Expected_Behavior: loaded bars and viewport unchanged, one era in the cache_
+    - _Preservation: non-FXCM keys unchanged (3.8)_
+    - _Requirements: 1.4, 2.5, 3.8_
+  - [x] 13.2 Write the property test for chart joins
+    - **Property 4: Bug Condition** - Chart joins and the Vela cache keep one era
+    - **Validates: Requirements 2.5**
+    - In `desktop/tests/p0-history-gaps.test.mjs` through `vela-patch.mjs`: the patched `BarStore` in vm, and the backfill, `replayLoadMore` and `mergeHistoryIntoReplay` paths on fake controllers. Also assert that a stop at a hole calls neither `setBarSeries` nor `notifySessionsBars` and leaves `rawBars` and the viewport unchanged
+  - [x] 13.3 Retry Replay forward loading in `vela-patches/replay.mjs`
+    - In `replayLoadForward` (the method block from `build.mjs:1878`): keep the fresh prefix that connects to `lastKnown`; reset the retry state after any success; on an empty or failed chunk, ask `__ncSeriesForwardEnd` and, without a definite end, retry after 600, 1500 and 4000 ms (generation-checked and cancelled by `endReplay`)
+    - After the last failure, or on a `hole` answer, call `replayPause()` and emit `replay:forward-stalled` with `{reason: 'error' | 'no-data', cursorTime, resumeAt}` once per stall
+    - Set `replayForwardExhausted` only at the live edge or on a `live-edge` or `hole` answer, and record which in `this._ncFwdEnd`
+    - In the step pairs (from `:1882`, `:1890`), an empty queue calls `endReplay("finished")` only when `_ncFwdEnd === 'live-edge'` or the tape reaches the live edge; otherwise it pauses and waits for the forward load
+    - Add the controller method `replayRetryForward()` and the facade method `retryForward()` next to `loadMore` (from `:1814`)
+    - _Bug_Condition: C7 (`replayForward`)_
+    - _Requirements: 1.7, 2.8_
+  - [x] 13.4 Write the property test for forward loading
+    - **Property 6: Bug Condition** - Replay forward loading retries and stops only on a definite end
+    - **Validates: Requirements 2.8**
+    - In `desktop/tests/p0-replay.test.mjs`: generated sequences of chunk outcomes (bars, empty, error, partial, reaching the live edge) and hook answers (`live-edge`, `hole`, none) on fake timers. Assert every clause of Property 6
+  - [x] 13.5 Require a connected cut in `canChangeReplayResolution`
+    - After it loads the 38 bars, the method requires the newest bar before the cut to connect to the cut (through `ncGap`, or within 7 days intraday, 10 days on D, 35 days on W and 100 days on M when the hook answers `undefined`) and a connected run of at least `minRequired` bars (30, 15 or 6). Otherwise it emits `replay:tf-unavailable` and returns false
+    - `revealedEnd` in the carry pair (from `build.mjs:1817-1818`) and in this method uses `__ncSeriesBarEnd`, with the fallback `time + barIntervalMs()`
+    - _Bug_Condition: C9 (`replayTfSwitch`)_
+    - _Requirements: 1.9, 1.16, 2.10, 2.11_
+  - [x] 13.6 Write the property test for the lower-timeframe switch
+    - **Property 8: Bug Condition** - Lower-timeframe switch needs connected bars at the cut
+    - **Validates: Requirements 2.10**
+    - In `desktop/tests/p0-replay.test.mjs`: generated revealed ends, timeframe pairs and loader results, with and without the hook. When the method returns false, the timeframe, cut and queue are unchanged
+  - [x] 13.7 Decide the Vela tail reload from the live edge
+    - In the `endReplay` pairs (from `build.mjs:1893-1898`), compute `needTailReload` from whether the tape reaches the live edge, independent of `replayForwardExhausted`, and never heal across a hole
+    - _Requirements: 1.15, 2.9, 2.17_
+  - [x] 13.8 Add the build match guards
+    - Each module's `apply` throws on a count mismatch. The chunk-P5CV6FJE guard (`build.mjs:2115-2146`) also checks for `__ncSeriesGap`, `replay:forward-stalled` and `retryForward(`
+    - In `desktop/tests/vela-patch-helper.test.mjs`, add tests for every triple's count on the vendored text and for `apply` throwing with the triple's name when a `from` no longer matches
+    - Run `npm run build`; it must succeed with the scroll-physics lock passing
+    - _Requirements: 3.8, 3.11, 3.14_
+
+- [x] 14. Fix the Replay wrapper and notices
+  - [x] 14.1 Use the FXCM period end and keep the anchor in `desktop/macos/tv-replay.js`
+    - Add `barEndOf(ctrl, bar)` = `__ncSeriesBarEnd(key, bar.time) ?? bar.time + tfMs`, with the key built as at `:648-673`. Use it for `anchorEnd` at start, step and `snapshotSource` (`:363`, `:506`, `:574`) and in `computeTvReplayCut` through an optional `barEnd` argument whose default keeps today's behavior
+    - The timeframe switch (`:398-401`) no longer recomputes `anchorEnd`. It only raises it to `barEndOf(last revealed bar)` when that is later
+    - The `loadReplayWindowAt` override (`:428-454`) joins `past` and `future` only where they connect
+    - _Bug_Condition: C10 (`replayRoundTrip`)_
+    - _Requirements: 1.16, 2.11_
+  - [x] 14.2 Reload the live tail on exit whatever the forward state
+    - In the atomic exit (`:720-818`), `needTail` is true when the reason is not `finished`, a `loadRange` exists and the tape's last bar is before the live edge (`Date.now() - max(4 * tfMs, 240 s)`, or the newest live bar when the market is closed), independent of `replayForwardExhausted` (`:752-754`)
+    - Keep the single `finalize` swap with `preserveView: true` and the live restart. The tape fallback runs only when the fresh tail is empty
+    - _Bug_Condition: user exit after forward history was marked exhausted (1.15)_
+    - _Expected_Behavior: live tail reloaded in one step (2.9, 2.17)_
+    - _Requirements: 1.8, 1.15, 2.9, 2.17_
+  - [x] 14.3 Write the property test for anchor round trips
+    - **Property 9: Bug Condition** - Replay cut round trips have zero drift on the FXCM grid
+    - **Validates: Requirements 2.11**
+    - In `desktop/tests/p0-replay.test.mjs`: series built from 1m bars on the FXCM grid, anchors on bar ends, and switch sequences over 1W, D, 4H, 1H, 15m, 5m, 1m and custom 10, 45 and 180 minutes. Assert every clause of Property 9. The existing spacing test in `tv-replay.test.mjs` keeps passing
+    - _Requirements: 1.16, 2.11_
+  - [x] 14.4 Write unit tests for the Replay exit
+    - In `desktop/tests/p0-replay.test.mjs`: exits with `replayForwardExhausted` true and false, a tape at and before the live edge, and a fresh tail that is empty or not. Assert one tail fetch exactly when `needTail` holds, one `setBarSeries` call, the tape fallback only for an empty tail, one `startLive` call and no frame that mixes replay and live bars
+    - _Requirements: 2.9, 2.17_
+  - [x] 14.5 Show the stall notice
+    - In `desktop/macos/chart-runtime.js`, `show()` (`:1084-1110`) gets an optional `onRetry` whose default is today's `setMarket({force: true})` (`:1105`). A `replay:forward-stalled` handler shows "Replay paused · the next bars did not load" with Retry calling `chart.replay.retryForward()` for `error`, and "No FXCM data after <date> · Replay paused" without Retry for `no-data`. No animation
+    - In `chart/replay-bar.js`, `replay:forward-stalled` calls `syncUi()` to show the paused state, next to the existing handlers (`:444-460`). No toast
+    - _Requirements: 2.8_
+  - [x] 14.6 Write unit tests for the notices
+    - In `desktop/tests/p0-replay.test.mjs`, in vm with a fake DOM as in `mac-runtime.test.mjs`: Retry calls `chart.replay.retryForward()` and not `setMarket`; the `no-data` notice has no Retry; no animation or transition classes are added; one notice per stall
+    - _Requirements: 2.8_
+
+- [x] 15. Checkpoint: Vela patches and Replay
+  - Run `npm run build`, then `node --test desktop/tests/*.test.mjs`. The Vela part of E4 (2.6), E7, E8c, E9 and E10 now pass. Properties 4, 6, 8 and 9, the exit and notice tests, `tv-replay`, `mac-runtime`, `tv-tools` and the preservation tests (Property 15) pass
+  - Run `git diff --quiet chart/scroll-physics.js`
+  - _Requirements: 3.7, 3.11, 3.14_
+
+- [x] 16. Fix the watchlist layout in `src/components/WatchlistPanel.tsx`
+  - [x] 16.1 Share one grid between the header and the rows
+    - Add `WL_GRID = 'grid grid-cols-[minmax(0,1fr)_var(--wl-price-w)_var(--wl-chg-w)] items-center gap-1 text-[11.5px]'` and use it for the header (`:268`) and the rows (`:407`). Give the header the same 13 px inset as the rows (`px-[13px]`)
+    - _Bug_Condition: C11 (`watchlistRow`)_
+    - _Requirements: 1.10, 2.12_
+  - [x] 16.2 Size the numeric columns to their content
+    - Set `--wl-price-w` and `--wl-chg-w` on the panel root to `calc(<n>ch + 2px)` from the widest formatted visible value, with `n` clamped to 5–12 for prices and 6–8 for Chg%. Recompute when the row set or a formatted length changes, not on every tick. Keep `tabular-nums`
+    - _Requirements: 2.12, 3.9_
+  - [x] 16.3 Let the tag shrink and hide before the ticker
+    - Wrap rule (design section 13), replacing the shrink rule: the symbol cell stays `flex items-center gap-1.5 min-w-0` with the flag button (`shrink-0`), `SymbolLogoBadge` (18 px) and a new wrap box, in that order
+    - The wrap box holds the ticker and the tag: `flex h-[18px] min-w-0 flex-1 flex-wrap content-start items-center gap-x-1.5 gap-y-[18px] overflow-hidden`
+    - The ticker is the box's first item: `min-w-0 truncate whitespace-nowrap text-[12px]` (default `shrink`), so it stays on the first line and truncates only when it alone does not fit
+    - The tag gets `inline-flex shrink-0 whitespace-nowrap` plus its current visual classes, with no `truncate` and no `hidden`. It wraps as a whole to the clipped second line when it does not fit at full width beside the full ticker
+    - Remove `@container/wl` from the watchlist root and the `@min-[17rem]/wl:` variant; nothing else uses them. Update the comment above the ticker to describe the wrap rule
+    - The flag button stays immediately before `SymbolLogoBadge` (`:414-436`). The row keeps its `title`
+    - The row's `aria-label` becomes `"<ticker>, <tag>, <price>, <chg>"`, with `<price>` = `formatWatchPrice(quote.price)` and `<chg>` = the signed percentage shown in the Chg% cell; omit the price without a quote and the chg when Chg% is null. Built in the existing row render, with no per-tick work of its own
+    - Update `desktop/tests/helpers/watchlist-layout.mjs` to model wrapping: in a flex-wrap box with a fixed one-line height and overflow hidden, an item is visible only if it fits entirely on the first line, and line breaking uses each item's full width. The helper self-test and E11 must keep passing
+    - Colors stay on `var(--c-*)` tokens; no motion; no new dependency
+    - _Expected_Behavior: full short ticker before the tag shrinks or hides (2.12)_
+    - _Preservation: interactions, values and colors unchanged (3.9)_
+    - _Requirements: 1.10, 2.12, 3.9_
+  - [x] 16.4 Write the property test for the watchlist layout
+    - **Property 10: Bug Condition** - Watchlist rows show the full short ticker first
+    - **Validates: Requirements 2.12**
+    - In `desktop/tests/p0-ui-sync.test.mjs` with `watchlist-layout.mjs`: panel widths of 250–420 px, catalog tickers and tags, and generated price and Chg% strings. The ticker gets its full text width whenever the tag is visible (not wrapped); the tag is visible only when it fits at full width beside the full ticker on the first line; when the ticker alone does not fit, it truncates and the tag is hidden; and the header's Last and Chg% columns sit at the same x-positions as the row columns
+  - [x] 16.5 Write the symbol-icons selector test for the new markup
+    - In `desktop/tests/symbol-icons.test.mjs`: a fake row built from the new `WatchlistPanel.tsx` markup, with the tag shown and hidden, answers `button[data-flag] + span` (`symbol-icons.js:912-918`) with the logo span
+    - _Requirements: 2.12, 3.9_
+  - [x] 16.6 Check the built container query
+    - `@container/wl` is removed (16.3), so this check no longer asserts a `@container wl` rule
+    - After `npm run build`, a test in `desktop/tests/p0-ui-sync.test.mjs` asserts that `public/shadcn.css` holds the rules for the wrap box classes `flex-wrap`, `h-[18px]`, `gap-y-[18px]` and `content-start` (minified forms accepted), and that `WatchlistPanel.tsx` no longer uses `@container/wl` or `@min-[17rem]/wl:`
+    - _Requirements: 2.12_
+
+- [x] 17. Checkpoint: watchlist
+  - Run `npm run build`, then `node --test desktop/tests/*.test.mjs`. E11 now passes. Property 10, the selector test, the wrap-class CSS test (16.6) and Property 16 (3.5) pass
+  - `npm run lint` and `npm run typecheck` match the baselines recorded in task 4
+  - _Requirements: 3.9, 3.14_
+
+- [x] 18. Fix Global Sync, layout drawings sync and the sync pill
+  - [x] 18.1 Tag sync events with a source in `vela-patches/sync-source.mjs`
+    - The patched `applySyncSetting(kind, setting, align = false, source = "api")` adds `source` to the `noobchart:drawings-sync-changed` detail (from `build.mjs:1243-1244`)
+    - The constructor call (`chunk-4RHDE7YW.js:10978`) passes `false, "boot"` and `applyState` (`:11601`) passes `false, "restore"`. Both identical layout-dropdown `onToggleSync` blocks (`:11085`, `:13141`, expected count 2) and the toolbar `onDrawingsSync` (`:11192-11193`) call `this.applySyncSetting(kind, value, true, "user")`. `this.sync.set` (`:10935`) keeps the source `api`
+    - Add the check for the `"user"` call sites to the chunk-4RHDE7YW guard (the block that throws at `build.mjs:1371`), where this chunk's patches are verified
+    - _Bug_Condition: C12 (`syncEvent`)_
+    - _Requirements: 1.11, 2.13_
+  - [x] 18.2 Create `chart/drawings-sync-policy.js`
+    - Pure `initialLayoutSync`, `shouldForceLayoutSync` and `createDrawingsSyncPersistListener`, as in design section 14. The listener acts only on `detail.source === 'user'`, records the layout choice, writes `noobchart_drawings_sync_off_v1` and never touches Global Sync
+    - _Requirements: 1.11, 1.12, 2.13, 2.14_
+  - [x] 18.3 Add the repair and the user record to `chart/global-sync.js`
+    - `repairGlobalSyncOnce()` runs inside the desktop branch of `defaultGlobalSyncForBoot()` (`:36-53`) before the master key is read. When `nc_w2_global_sync_repair_v1` is absent, it sets the master key to `'1'` if the key is `'0'` and `nc_w2_global_sync_user_v1` is absent, then writes the marker `{"at": <ms>, "changed": true | false}`. The `nc_w2_enable_all_sync_v1` migration branch (`:39-44`) also writes the marker
+    - `setGlobalSyncEnabled(enabled, local = true, source = 'api')` (`:147-160`) writes the user record `'1'` or `'0'` only for `source === 'user'`. The `storage` mirror (`local = false`) does not write it
+    - New `setActiveTabDrawingsSync(choice)` stores `drawingsSync` in the active tab entry and emits `noobchart:tabs-changed`
+    - All keys stay in raw `window.localStorage`, as today
+    - _Bug_Condition: C15 (`boot`)_
+    - _Preservation: key names and value formats unchanged (3.10)_
+    - _Requirements: 1.14, 2.16, 3.10_
+  - [x] 18.4 Fix the listener order and the forced layout sync in `market-chart.js`
+    - Remove `window.__ncDrawingsSyncPersistListener` before `new VelaWorkspace` (`:1228`; the removal is at `:1265-1267` today). Compute `sync.drawings` with `initialLayoutSync` (`:1222-1223`). Attach the policy listener after construction (in place of `:1268-1274`)
+    - Guard the forced-sync sites (`:1261-1264`, `:1421-1423`, `:1670-1676`) with `shouldForceLayoutSync`
+    - In the bridge, add `getLayoutDrawingsSync()`, and make `setGlobalSync(on)` call `setGlobalSyncEnabled(on, true, 'user')`
+    - _Bug_Condition: C12, C13 (`syncEvent`)_
+    - _Requirements: 1.11, 1.12, 2.13, 2.14_
+  - [x] 18.5 Write the property test for Global Sync changes
+    - **Property 11: Bug Condition** - Only explicit user toggles change Global Sync
+    - **Validates: Requirements 2.13, 2.14**
+    - In `desktop/tests/p0-ui-sync.test.mjs` with `sync-env.mjs` and the policy module: generated sequences of boots, tab switches, layout restores, cloud-hydrated `applyState` calls, API `sync.set` calls, user layout toggles and user Global Sync toggles across two windows
+  - [x] 18.6 Write the property test for the repair
+    - **Property 13: Bug Condition** - One-time lossless Global Sync repair
+    - **Validates: Requirements 2.16**
+    - In `desktop/tests/p0-ui-sync.test.mjs`: every initial storage combination, followed by generated boots and toggles. At most one repair, never after a user toggle, and unchanged key names and value formats
+  - [x] 18.7 Create `chart/sync-status.js` and use it in the pill
+    - `syncPillState({globalSync, layoutSync, cloud})` returns `{label, dot, tooltip, ariaLabel}` following the table and the three-line tooltip of design section 15
+    - In `src/components/TerminalQuickBar.tsx` (`:137-141`), use it, and read the three inputs on `noobchart:global-sync-changed`, `noobchart:drawings-sync-changed`, `noobchart:cloud-state`, `noobchart:tabs-changed`, `noobchart:workspace-mounted` and `storage` events. The click still toggles Global Sync only, with source `user`. Classes and press feedback are unchanged
+    - _Bug_Condition: C14 (`syncPill`)_
+    - _Requirements: 1.13, 2.15_
+  - [x] 18.8 Write the property test for the pill
+    - **Property 12: Bug Condition** - Sync pill shows the combined state
+    - **Validates: Requirements 2.15**
+    - In `desktop/tests/p0-ui-sync.test.mjs`: every combination of Global Sync, layout sync and cloud state (`Local only`, `Connecting`, `Saving`, `Retry pending`, `Offline`, `Cloud synced` and `''` for the web build)
+  - [x] 18.9 Write unit tests for the sync tables and patches
+    - The `syncPillState` table rows; the `initialLayoutSync` and `shouldForceLayoutSync` tables; the `sync-source.mjs` match counts on the vendored chunk-4RHDE7YW text (`onToggleSync` count 2); a static check that `market-chart.js` removes the listener before `new VelaWorkspace(`
+    - _Requirements: 2.13, 2.15, 3.10_
+
+- [x] 19. Checkpoint: sync
+  - Run `npm run build`, then `node --test desktop/tests/*.test.mjs`. E12–E15 now pass. Properties 11–13, the sync unit tests, `drawing-sync`, `sync-guard` and Property 16 (3.6) pass
+  - `npm run lint` and `npm run typecheck` match the baselines recorded in task 4
+  - _Requirements: 3.10, 3.14_
+
+- [x] 20. Verify the fix: fix checking, preservation and integration
+  - [x] 20.1 Re-run the exploration tests
+    - **IMPORTANT**: re-run the same `desktop/tests/p0-exploration.test.mjs` from task 2. Do not edit or replace its tests
+    - **EXPECTED OUTCOME**: E1–E15 pass, including E8a–E8c. This confirms the expected behavior of Properties 1–13 on the recorded counterexamples
+    - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 2.8, 2.9, 2.10, 2.11, 2.12, 2.13, 2.14, 2.15, 2.16, 2.17_
+  - [x] 20.2 Re-run the preservation tests
+    - **IMPORTANT**: re-run the same Property 14, 15 and 16 tests in `desktop/tests/p0-preserve.test.mjs` from task 3. Do not write new tests
+    - **EXPECTED OUTCOME**: every test passes, which confirms no regressions
+    - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 3.9, 3.10_
+  - [x] 20.3 Write the unfixed-VPS integration test
+    - In `desktop/tests/p0-integration.test.mjs`: a mocked server that returns old-era rows for cursors in the hole, driven through `recentCharts` → `historyReader` → `loadHistory` and then the patched Vela backfill. The chart stops at the newest era, a second scroll within 10 minutes makes no remote call, and a cursor at or before `gapFrom` (a Replay date jump) still returns the old era
+    - _Requirements: 2.3, 2.5, 3.13_
+  - [x] 20.4 Write the fixed-VPS integration test
+    - A staged candle store plus a fake `fetchRawResult` that has the hole's bars. Scrolling across the former hole returns connected pages, and a second request uses the verdict cache
+    - Multi-fill case: XAUUSD 15m with the stored series missing 2026-09-21 → 2026-10-12 (15 weekdays, 1,380 bars, all present at the fake FXCM). Scroll repeatedly from `gapBefore − 1`, each request at the oldest served bar − 1. The series must end connected with all 7,514 bars and no silent gap: the 180 bars of Mon 09-21 22:00Z → Tue 09-22 19:45Z are served, no answer joins the older stored era across an open seam, and every intermediate answer is connected or `pending: true`
+    - _Requirements: 2.1, 2.2_
+  - [x] 20.5 Write the Replay stepping integration test
+    - Replay 4H → 15m with connected 15m data: stepping and autoplay continue past the queued bars through one transient empty chunk. With three failures the stall notice shows, and Retry resumes playback
+    - _Requirements: 2.8, 2.10_
+  - [x] 20.6 Write the Replay exit integration test
+    - Exit after a stall: the harness provider phase stays `ready`, the atomic exit fetches the live tail once, calls `setBarSeries` once with live bars only and then `startLive`
+    - _Requirements: 2.9, 2.17_
+  - [x] 20.7 Write the sync integration test
+    - Boot with Tab 4's layout sync off, switch tabs, restore, hydrate, then toggle Global Sync from the pill in one window and watch the mirror in a second fake window. The pill label follows each step and the master key changes only on the toggle
+    - _Requirements: 2.13, 2.14, 2.15_
+  - [x] 20.8 Run the full suite
+    - Run `npm run build`, then `node --test desktop/tests/*.test.mjs`: 0 failures
+    - _Requirements: 3.14_
+
+- [x] 21. Final local verification on this Mac
+  - [x] 21.1 Run the checks
+    - `npm run build`
+    - `node --test desktop/tests/*.test.mjs`: 0 failures (the 227 existing tests plus the new ones)
+    - `npm run lint`: 0 errors and only the 7 pre-existing warnings
+    - `npm run typecheck`: clean; list any issue that existed before the fix separately from new ones
+    - `git diff --quiet chart/scroll-physics.js`
+    - _Requirements: 3.11, 3.14_
+  - [x] 21.2 Build the app
+    - Run `bash desktop/build-mac-app.sh`. It writes `desktop/build/NoobChart.app`
+    - Confirm that the bundle contains `gap-scan.mjs`: `find desktop/build/NoobChart.app -name gap-scan.mjs`
+    - _Requirements: 3.12_
+  - [x] 21.3 Install the app (after user confirmation)
+    - Ask the user before replacing `/Applications/NoobChart.app`. Quit NoobChart, move the current bundle aside with `mv /Applications/NoobChart.app "/Applications/NoobChart.app.prev-$(date -u +%Y%m%dT%H%M%SZ)"`, then run:
+      - `ditto --norsrc desktop/build/NoobChart.app /Applications/NoobChart.app`
+      - `xattr -cr /Applications/NoobChart.app`
+      - `codesign --force --deep --sign - /Applications/NoobChart.app`
+      - `codesign --verify --deep --strict /Applications/NoobChart.app`
+    - Open it with `open -a /Applications/NoobChart.app`
+    - _Requirements: 3.13_
+  - [x] 21.4 Check the engine, the diagnostic and the price badge
+    - `curl -s http://127.0.0.1:45112/health` and `curl -s http://127.0.0.1:45112/fxcm-status`: the engine is up, the stream is connected and no key appears in the output
+    - `curl -s 'http://127.0.0.1:45112/fxcm-diag?symbols=XAUUSD,USOIL,EURUSD,NAS100,BTCUSD&tfs=1,5,15,60,240,D,W,M&depth=3'`, repeated every 10 s until `state` is `done`. Expect 0 served holes on the Mac side for every series, raw holes where the VPS database holds eras, and `closeEqualsBid: true` for XAUUSD on 1m and 15m
+    - Compare the XAUUSD·FXCM price badge in the app with the latest bid. When they match, close the badge part of 1.6 as a non-defect (the reconcile part is fixed in task 11.8); otherwise record the confirmed badge defect and stop for user input
+    - Check that the price badge equals the last price on one cTrader symbol and one Binance symbol
+    - _Requirements: 1.6, 2.7, 3.8, 3.12_
+  - [x] 21.5 Check history in the app
+    - Scroll XAUUSD·FXCM·15m and USOIL·FXCM·15m to the left. The chart stops at the start of the newest era, with no 2,600 → 4,100 or 40 → 82 jump, and a second scroll within 10 minutes sends no new history request (engine `/fxcm-status` counters)
+    - Weekends, the 17:00 break and holidays still show adjacent candles on EURUSD, NAS100 and BTCUSD
+    - _Requirements: 2.3, 2.5, 3.1, 3.2_
+  - [x] 21.6 Check Replay in the app
+    - On XAUUSD·FXCM, start Replay on 4H, switch to 15m, then step and autoplay past 1,200 bars
+    - Switch 1W → 4H → 1H → 15m → 5m → 1m → 1W and confirm the same revealed end; switch to a timeframe without connected bars and confirm the "lower timeframe data not available" notice with the timeframe and cut unchanged
+    - Exit Replay and confirm live bars and live ticks with no mixed frame
+    - _Requirements: 1.16, 2.8, 2.9, 2.10, 2.11, 2.17, 3.7_
+  - [x] 21.7 Check Global Sync across restarts and windows
+    - Turn Global Sync on, restart the app (`osascript -e 'quit app "NoobChart"'`, then `open -a /Applications/NoobChart.app`), open a second window and open Tab 4. The pill reads `Global Sync` in both windows
+    - Turn Global Sync off from the pill, restart, and confirm that it stays off. Toggle layout drawings sync on one tab and confirm that the other tabs keep their own setting
+    - _Requirements: 2.13, 2.14, 2.15, 2.16, 3.10_
+  - [x] 21.8 Take watchlist screenshots
+    - At the 304 px default and the 250 px minimum sidebar width, in the light and the dark theme, capture with `screencapture -x ~/Desktop/nc-watchlist-<width>-<theme>.png`
+    - Confirm the full XAUUSD and USOIL tickers, aligned Last and Chg% columns and crisp icons, and that row click, Enter, Space, flags, remove, the context menu and sorting still work
+    - _Requirements: 2.12, 3.9_
+  - [x] 21.9 Check chart performance
+    - Pan and zoom a 1m chart with indicators and confirm smooth 60 FPS interaction
+    - _Requirements: 3.11_
+
+- [x] 22. Deploy the server fix to the Azure FXCM VPS (nothing in this task runs without explicit user approval)
+  - [x] 22.1 Stop and ask the user for explicit approval
+    - Show the diff of `azure-fxcm/server.mjs`, `azure-fxcm/candle-db.mjs`, `desktop/fxcm/canonical-bars.mjs` and the new `azure-fxcm/gap-report.mjs`, the steps below and the rollback plan. Wait for an explicit yes
+    - Until then, the Mac-side cut from tasks 9 and 13 protects the chart
+    - _Requirements: 3.13_
+  - [x] 22.2 Inspect the VPS read-only
+    - Over SSH with `~/.ssh/id_ed25519_noobchart`, confirm that the host is the FXCM VPS and not `noobchart-my` (172.197.220.58)
+    - Read the unit name and state (`systemctl show <unit> -p ActiveState -p FragmentPath -p WorkingDirectory`), `node --version`, and `ls -l /opt/noobchart-fxcm /var/lib/noobchart-fxcm`. Confirm the install directory (expected `/opt/noobchart-fxcm`) and the database path (expected `/var/lib/noobchart-fxcm/candles.db`)
+    - Never run `systemctl cat`, `env` or `printenv`, and never print unit `Environment=` lines or drop-in files
+    - _Requirements: 3.12, 3.13_
+  - [x] 22.3 Back up the live database
+    - Read `sqlite3 <db> "SELECT COUNT(*) FROM bars"`, then run `sqlite3 <db> ".backup '<db>.backup-<UTC>.db'"` (or `VACUUM INTO` through `node` when `sqlite3` is missing), then read the same count on the backup. It must equal the count read just before the backup, apart from rows ingested during it
+    - _Requirements: 3.3, 3.13_
+  - [x] 22.4 Dry-run the gap report on a copy
+    - Copy the backup into a `mktemp -d` directory together with the new `candle-db.mjs`, `canonical-bars.mjs`, `calendar-history.mjs`, `altare-months.mjs` and `gap-report.mjs`
+    - Run `node gap-report.mjs --db <copy> --symbols XAUUSD,USOIL,EURUSD,NAS100,BTCUSD --tfs 1,5,15,60,240,D,W,M`. Show the holes and the planned answers to the user and wait for approval to deploy
+    - _Requirements: 2.1, 3.13_
+  - [x] 22.5 Back up the deployed files
+    - Copy the deployed `server.mjs`, `candle-db.mjs`, `canonical-bars.mjs`, `calendar-history.mjs` and `altare-months.mjs` into a timestamped backup directory on the VPS
+    - _Requirements: 3.13_
+  - [x] 22.6 Deploy and restart
+    - Copy `server.mjs`, `candle-db.mjs`, `canonical-bars.mjs` and `gap-report.mjs` into the install directory with `scp -i ~/.ssh/id_ed25519_noobchart`, restart the unit (`sudo systemctl restart <unit>`) and check `/healthz`: phase `ready` and `dbBars` not lower than before
+    - _Requirements: 2.1, 2.2, 3.4, 3.6_
+  - [x] 22.7 Verify from the Mac
+    - Run the `/fxcm-diag` command from 21.4. Older history is continuous and the raw holes left are FXCM-native only
+    - After the 10-minute engine marker TTL or an engine restart, scroll XAUUSD·FXCM·15m and USOIL·FXCM·15m across the former holes
+    - _Requirements: 2.1, 2.2, 2.5_
+  - [x] 22.8 Roll back if a check fails
+    - With the user's approval, restore the files from 22.5 and restart the unit. The database needs no rollback because the fix only adds rows
+    - _Requirements: 3.3, 3.13_
+
+## Notes
+
+- Bugfix tasks run in order; there is no dependency graph.
+- Exploration tests (task 2) fail before the fix and pass after it. Preservation tests (task 3) pass before and after.
+- Between layers, the exploration tests of layers that are not fixed yet keep failing, and every other test must pass. Each checkpoint names the exploration tests that must pass by then.
+- Property tests map to design Properties 1–16: Property 1 (5.4, 11.2), 2 (7.5), 3 (9.6), 4 (13.2), 5 (11.9), 6 (13.4), 7 (11.4), 8 (13.6), 9 (14.3), 10 (16.4), 11 (18.5), 12 (18.8), 13 (18.6), 14 (3.1–3.3), 15 (3.4), 16 (3.5, 3.6).
+- Deviations from design.md, made so each test can run: the verbatim patch move (1.2) and the `createBarSubscription` export (1.4) happen before the exploration tests; the historical serve loop becomes `serveHistorical` in `candle-db.mjs` (7.2); `fetchRawResult` is tested through a marked vm block (7.3, 7.6); the diagnostic's request checks live in `gap-scan.mjs` (9.8); the `"user"` guard sits in the chunk-4RHDE7YW guard (18.1); Properties 14–16 live in `p0-preserve.test.mjs`; E8c covers clause 1.15.
+
+## Traceability check
+
+| Clauses | Tasks |
+|---|---|
+| 1.1, 1.2, 2.1, 2.2 | 2.1, 7.1–7.6, 20.4, 22.4, 22.6, 22.7 |
+| 1.3, 2.3, 2.4 | 2.2, 5.2, 9.1–9.3, 9.6, 9.7, 20.3 |
+| 1.4, 2.5 | 2.3, 2.6, 9.4, 11.5, 11.6, 13.1, 13.2, 20.3, 21.5 |
+| 1.5, 2.6 | 2.4, 5.1, 5.3, 5.4, 11.1, 11.2 |
+| 1.6, 2.7 | 1.4, 2.5, 9.8, 11.8, 11.9, 21.4 |
+| 1.7, 2.8 | 2.7, 13.3, 13.4, 14.5, 14.6, 20.5, 21.6 |
+| 1.8, 2.9 | 2.8, 9.5, 11.3, 11.4, 13.7, 14.2, 14.4, 20.6 |
+| 1.15, 2.17 | 2.8, 13.7, 14.2, 14.4, 20.6, 21.6 |
+| 1.9, 2.10 | 2.9, 13.5, 13.6, 20.5, 21.6 |
+| 1.16, 2.11 | 2.10, 2.14, 5.2, 11.6, 11.7, 13.5, 14.1, 14.3, 21.6 |
+| 1.10, 2.12 | 1.7, 2.11, 16.1–16.6, 21.8 |
+| 1.11, 1.12, 2.13, 2.14 | 2.12, 18.1, 18.2, 18.4, 18.5, 20.7, 21.7 |
+| 1.13, 2.15 | 2.13, 18.7, 18.8, 18.9, 20.7, 21.7 |
+| 1.14, 2.16 | 2.13, 18.3, 18.6, 21.7 |
+| 3.1, 3.2, 3.4 | 3.1, 5.1, 7.3, 7.4, 20.2, 21.5 |
+| 3.3, 3.6 | 3.2, 7.1, 7.2, 7.4, 7.7, 22.3, 22.6 |
+| 3.5, 3.7 | 3.4, 3.7, 5.1, 11.8, 11.9, 15, 21.6 |
+| 3.8 | 1.2, 1.3, 3.3, 3.4, 11.6, 11.7, 13.1, 13.8, 21.4 |
+| 3.9, 3.10 | 3.5, 3.6, 16.2, 16.3, 16.5, 18.3, 18.9, 21.7, 21.8 |
+| 3.11 | 1.2, 3.7, 13.8, 15, 21.1, 21.9 |
+| 3.12 | 1.1, 1.5, 3.7, 7.6–7.8, 9.8–9.10, 21.2, 21.4, 22.2 |
+| 3.13 | 7.7, 9.7, 20.3, 21.3, 22.1–22.8 |
+| 3.14 | 1.1, 1.9, 3.8, 4, 6, 8, 10, 12, 13.8, 15, 17, 19, 20.8, 21.1 |

@@ -65,7 +65,7 @@ function createSseTickHub(streamUrl, brokerFilter = '') {
   };
 }
 
-function createBarSubscription(hub, getBaseLastBar, ticker, timeframe, onBar, hintedType = '', updateBaseLastBar = null, bucketHintType = '') {
+export function createBarSubscription(hub, getBaseLastBar, ticker, timeframe, onBar, hintedType = '', updateBaseLastBar = null, bucketHintType = '') {
   const intervalMs = timeframeToMs(timeframe);
   let cur = null;
   const bucketType = bucketHintType || hintedType;

@@ -5,7 +5,14 @@ import { createInterface } from 'node:readline';
 import { createServer } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
-import { bgRefreshAllowed, createCandleDB, hasUnsettledClosed, liveServeMode } from './candle-db.mjs';
+import {
+  bgRefreshAllowed,
+  createCandleDB,
+  createGapVerdicts,
+  hasUnsettledClosed,
+  liveServeMode,
+  serveHistorical,
+} from './candle-db.mjs';
 import { canonicalizeBars, isLiveTailStale } from './canonical-bars.mjs';
 import { calendarHistory } from './calendar-history.mjs';
 
@@ -50,6 +57,9 @@ const liveRefreshAt = new Map();
 const BG_REFRESH_MIN_MS = 2_000;
 const BG_REFRESH_MAX_QUEUED = 8;
 const SSE_PING_MS = 15_000;
+// Gap verdicts of historical reads (candle-db.createGapVerdicts): 'closure' for a suspect range
+// FXCM confirmed empty, 'nodata' for a hole FXCM confirmed empty. Memory only, lost on restart.
+const gapVerdicts = createGapVerdicts();
 
 const normKey = (s) => String(s || '').replaceAll('/', '').toUpperCase();
 
@@ -75,6 +85,12 @@ function pushTick(ticker, time, bid, ask) {
   }
 }
 
+// nc:raw-queue:start
+// The serialized PriceHistoryAPI queue. Tests load this block as text in vm with fakes for the
+// module-level names it uses (requests, pendingQueue, inflightRemote, child, phase, symbols,
+// quotes, db, canonicalizeBars, reqSeq), so it must not reference anything else.
+// `complete` is true only when the ingestor sent `end` for the request; a timeout, a write
+// failure, a closed ingestor, a full queue or a non-ready ingestor resolve complete: false.
 function finishReq(id, complete = false) {
   const job = requests.get(id);
   if (!job) return;
@@ -94,7 +110,7 @@ function finishReq(id, complete = false) {
       fetchedAt: job.startedAt || 0,
     });
   }
-  job.resolve(clean);
+  job.resolve({ rows: clean, complete: complete === true });
   drainQueue();
 }
 
@@ -105,10 +121,11 @@ function drainQueue() {
   }
 }
 
-function fetchRaw(ticker, tf, to = 0, maxBars = 300) {
+// Resolves {rows, complete}. Identical in-flight requests share one ingestor call.
+function fetchRawResult(ticker, tf, to = 0, maxBars = 300) {
   const dedupeKey = `${ticker}|${tf}|${to}|${maxBars}`;
   if (inflightRemote.has(dedupeKey)) return inflightRemote.get(dedupeKey);
-  if (!child || phase !== 'ready' || !symbols.has(ticker)) return Promise.resolve([]);
+  if (!child || phase !== 'ready' || !symbols.has(ticker)) return Promise.resolve({ rows: [], complete: false });
   const jobPromise = new Promise((resolve) => {
     const dispatch = () => {
       const id = String(++reqSeq);
@@ -129,7 +146,7 @@ function fetchRaw(ticker, tf, to = 0, maxBars = 300) {
     };
     if (requests.size >= 1) {
       if (pendingQueue.length >= 64) {
-        resolve([]);
+        resolve({ rows: [], complete: false });
         return;
       }
       pendingQueue.push({ start: dispatch });
@@ -141,17 +158,71 @@ function fetchRaw(ticker, tf, to = 0, maxBars = 300) {
   return jobPromise;
 }
 
+// Rows only, as before: calRemote and the refresh path keep their behavior.
+function fetchRaw(ticker, tf, to = 0, maxBars = 300) {
+  return fetchRawResult(ticker, tf, to, maxBars).then((r) => r.rows);
+}
+// nc:raw-queue:end
+
 const calRemote = calendarHistory(async (p) => {
   const rows = await fetchRaw(p.symbol, p.tf, Number(p.to) || 0, Math.min(1200, Number(p.depth) || 300));
   return { phase, bars: rows };
 });
 
+// Returns {bars, meta}. `meta` holds only the gap fields that are set (noData, gapBefore, gapFrom,
+// pending) and is empty for a connected read, so the /bars body stays {phase, count, bars}.
+//   Historical (to > 0): candle-db.serveHistorical serves the connected run at the suspect cut
+//   level, fills a blocking gap from FXCM at the gap cursor (at most 2 fills) and marks holes.
+//   Live (to = 0): the connected run at the hole cut level; liveServeMode, bgRefreshAllowed and
+//   refreshRemote are unchanged and get the connected count. When a hole cut the window, meta gets
+//   gapBefore (oldest bar of the served run) and gapFrom (newest bar of the older era).
+// 2m and 3m are served from the 1m base rows, cut before aggregation.
 async function loadBars(ticker, tf, to = 0, depth = 300) {
   const safeDepth = Math.min(2400, Math.max(1, Math.trunc(Number(depth) || 300)));
   const baseTf = ['2', '3'].includes(tf) ? '1' : tf;
   const mult = baseTf === tf ? 1 : Number(tf);
   const needBase = Math.min(2400, safeDepth * mult + mult);
-  const cached = db.getBars(ticker, baseTf, to, needBase);
+
+  // Aggregate M1 -> M2/M3 cleanly
+  const finish = (baseRows) => {
+    if (!baseRows.length) return [];
+    if (baseTf === tf) return baseRows.slice(-safeDepth);
+    const out = [];
+    const ms = STEPS[tf] * 60_000;
+    for (const b of baseRows) {
+      if (to && b.time > to) continue;
+      const key = Math.floor(b.time / ms) * ms;
+      const last = out.at(-1);
+      if (last?.time === key) {
+        last.high = Math.max(last.high, b.high);
+        last.low = Math.min(last.low, b.low);
+        last.close = b.close;
+        last.volume += b.volume;
+      } else {
+        out.push({ ...b, time: key });
+      }
+    }
+    if (mult > 1 && out.length > 1 && out[0].time < baseRows[0].time) out.shift();
+    return out.slice(-safeDepth);
+  };
+
+  if (to > 0) {
+    const served = await serveHistorical({
+      db,
+      verdicts: gapVerdicts,
+      fetchRawResult,
+      ready: () => !closing && phase === 'ready',
+      refPrice: () => quotes.get(ticker)?.bid || 0,
+    }, { symbol: ticker, tf: baseTf, to, need: needBase });
+    const bars = finish(served.bars);
+    const meta = { ...served.meta };
+    if (Object.hasOwn(meta, 'noData')) meta.noData = bars.length === 0;
+    return { bars, meta };
+  }
+
+  const live = db.getConnectedBars(ticker, baseTf, to, needBase, { cut: 'hole' });
+  const cached = live.bars;
+  let gap = live.gap;
   const updatedAt = db.getUpdatedAt(ticker, baseTf);
   const isCal = ['D', 'W', 'M'].includes(baseTf);
   const stepMs = (STEPS[baseTf] || 15) * 60_000;
@@ -162,8 +233,8 @@ async function loadBars(ticker, tf, to = 0, depth = 300) {
   // Serve policy (candle-db.liveServeMode): 'db' answers from SQLite, 'swr' answers from SQLite and
   // refreshes from PriceHistoryAPI in the background, 'sync' refreshes first. A live series that
   // ticks keep current is served at once at any age; a volume-0 closed row near the tail forces a
-  // refresh so the official FXCM bar replaces it. Historical reads keep the cached-count rule.
-  // Refreshes only run while the ingestor is ready, as before.
+  // refresh so the official FXCM bar replaces it. `cachedCount` is the connected run, so a window
+  // cut by a hole refreshes like a short one. Refreshes only run while the ingestor is ready.
   const mode = liveServeMode({
     to,
     tf: baseTf,
@@ -232,29 +303,10 @@ async function loadBars(ticker, tf, to = 0, depth = 300) {
     }
   } else if (mode === 'sync' && phase === 'ready') {
     await refreshRemote();
-    baseRows = db.getBars(ticker, baseTf, to, needBase);
+    ({ bars: baseRows, gap } = db.getConnectedBars(ticker, baseTf, to, needBase, { cut: 'hole' }));
   }
-  if (!baseRows.length) return [];
-  if (baseTf === tf) return baseRows.slice(-safeDepth);
-
-  // Aggregate M1 -> M2/M3 cleanly
-  const out = [];
-  const ms = STEPS[tf] * 60_000;
-  for (const b of baseRows) {
-    if (to && b.time > to) continue;
-    const key = Math.floor(b.time / ms) * ms;
-    const last = out.at(-1);
-    if (last?.time === key) {
-      last.high = Math.max(last.high, b.high);
-      last.low = Math.min(last.low, b.low);
-      last.close = b.close;
-      last.volume += b.volume;
-    } else {
-      out.push({ ...b, time: key });
-    }
-  }
-  if (mult > 1 && out.length > 1 && out[0].time < baseRows[0].time) out.shift();
-  return out.slice(-safeDepth);
+  const meta = gap ? { gapBefore: gap.nextTime, gapFrom: gap.prevTime } : {};
+  return { bars: finish(baseRows), meta };
 }
 
 function scheduleWarm() {
@@ -485,10 +537,13 @@ const server = createServer(async (req, res) => {
         return res.end(hit.body);
       }
     }
-    const bars = await loadBars(ticker, tf, to, depth);
-    const body = JSON.stringify({ phase, count: symbols.size, bars });
+    const { bars, meta } = await loadBars(ticker, tf, to, depth);
+    // Gap fields (noData, gapBefore, gapFrom, pending) are added only when set; a connected read
+    // keeps exactly {phase, count, bars}.
+    const body = JSON.stringify({ phase, count: symbols.size, bars, ...meta });
     const gz = body.length > 1500 ? gzipSync(body, { level: 1 }) : null;
-    if (to > 0 && bars.length && phase === 'ready') {
+    // A pending answer (the gap could not be verified this time) is never cached.
+    if (to > 0 && bars.length && !meta.pending && phase === 'ready') {
       const ttl = to < Date.now() - 86_400_000 ? 600_000 : 10_000;
       respCache.delete(cKey);
       respCache.set(cKey, { body, gz, exp: Date.now() + ttl });

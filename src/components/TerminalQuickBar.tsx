@@ -19,6 +19,13 @@ import { Switch } from '@/components/ui/switch';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { openCommandPalette } from '@/components/CommandPalette';
 import { MobileActionDrawer } from '@/components/MobileActionDrawer';
+import { syncPillState } from '../../chart/sync-status.js';
+
+const SYNC_DOT_CLASS = {
+  amber: 'bg-amber-500',
+  emerald: 'bg-emerald-500',
+  dim: 'bg-current opacity-40',
+} as const;
 
 /**
  * Lightweight quick-access controls mounted cleanly inside `.vela-topbar-right` (via portal)
@@ -29,13 +36,18 @@ export const TerminalQuickBar = React.memo(function TerminalQuickBar() {
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [gridOn, setGridOn] = React.useState(true);
   const [globalSyncOn, setGlobalSyncOn] = React.useState(true);
+  const [layoutSyncOn, setLayoutSyncOn] = React.useState(false);
   const readCloud = () => (window as Window & {__ncDrawingCloudState?: () => string}).__ncDrawingCloudState?.() ?? '';
   const [cloud, setCloud] = React.useState(readCloud);
   React.useEffect(() => {
     const refresh = () => setCloud(readCloud());
     window.addEventListener('noobchart:cloud-state', refresh);
+    window.addEventListener('storage', refresh);
     refresh();
-    return () => window.removeEventListener('noobchart:cloud-state', refresh);
+    return () => {
+      window.removeEventListener('noobchart:cloud-state', refresh);
+      window.removeEventListener('storage', refresh);
+    };
   }, []);
 
   const attach = React.useCallback(() => {
@@ -66,6 +78,10 @@ export const TerminalQuickBar = React.memo(function TerminalQuickBar() {
       const gs = Boolean(b.getGlobalSync());
       setGlobalSyncOn((prev) => (prev === gs ? prev : gs));
     }
+    if (typeof b.getLayoutDrawingsSync === 'function') {
+      const ls = b.getLayoutDrawingsSync() === true;
+      setLayoutSyncOn((prev) => (prev === ls ? prev : ls));
+    }
   }, []);
 
   React.useEffect(() => {
@@ -95,11 +111,20 @@ export const TerminalQuickBar = React.memo(function TerminalQuickBar() {
       ensureAttached();
       syncGridState();
     };
+    // The event fires while a new workspace is still being built (source "boot"), before the
+    // bridge sees it, so its `active` flag is the layout state; the bridge is read otherwise.
+    const onDrawingsSync = (e: Event) => {
+      const active = (e as CustomEvent<{ active?: unknown } | null>).detail?.active;
+      if (typeof active === 'boolean') setLayoutSyncOn((prev) => (prev === active ? prev : active));
+      else syncGridState();
+    };
     window.addEventListener('noobchart:workspace-mounted', onWorkspaceOrTab);
     window.addEventListener('noobchart:tabs-changed', onWorkspaceOrTab);
     window.addEventListener('noobchart:appearance-changed', syncGridState);
     window.addEventListener('noobchart:cloud-hydrated', syncGridState);
     window.addEventListener('noobchart:global-sync-changed', syncGridState);
+    window.addEventListener('noobchart:drawings-sync-changed', onDrawingsSync);
+    window.addEventListener('storage', syncGridState);
     return () => {
       obs?.disconnect();
       window.removeEventListener('noobchart:workspace-mounted', onWorkspaceOrTab);
@@ -107,8 +132,12 @@ export const TerminalQuickBar = React.memo(function TerminalQuickBar() {
       window.removeEventListener('noobchart:appearance-changed', syncGridState);
       window.removeEventListener('noobchart:cloud-hydrated', syncGridState);
       window.removeEventListener('noobchart:global-sync-changed', syncGridState);
+      window.removeEventListener('noobchart:drawings-sync-changed', onDrawingsSync);
+      window.removeEventListener('storage', syncGridState);
     };
   }, [attach, syncGridState]);
+
+  const pill = syncPillState({ globalSync: globalSyncOn, layoutSync: layoutSyncOn, cloud });
 
   const bar = (
     <div className="nc-ui inline-flex items-center gap-1">
@@ -129,24 +158,25 @@ export const TerminalQuickBar = React.memo(function TerminalQuickBar() {
                 ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/15'
                 : 'border-[var(--c-border,var(--border))] !bg-transparent !text-[var(--c-text-muted,var(--muted-foreground))] hover:!bg-[var(--c-surface-2,var(--accent))]'
             }`}
-            aria-label={`Global Sync (${globalSyncOn ? 'ON' : 'OFF'})`}
+            aria-label={pill.ariaLabel}
             aria-pressed={globalSyncOn}
             data-nc-global-sync-pill
           >
             <Globe className="size-3.5" strokeWidth={2} />
-            <span className="hidden md:inline">{cloud ? (globalSyncOn ? 'Global Sync' : 'Sync off') : 'Sync'}</span>
+            <span className="hidden md:inline">{pill.label}</span>
             <span
-              className={`size-1.5 rounded-full ${cloud && cloud !== 'Cloud synced' ? 'bg-amber-500' : globalSyncOn ? 'bg-emerald-500' : 'bg-current opacity-40'}`}
+              className={`size-1.5 rounded-full ${SYNC_DOT_CLASS[pill.dot]}`}
               aria-hidden="true"
             />
           </Button>
         </TooltipTrigger>
         <TooltipContent side="bottom">
-          {cloud ? <><strong>{cloud}</strong><br/>{globalSyncOn
-            ? 'Same symbol across all tabs, layouts and windows'
-            : 'Drawings stay in this tab'}</> : globalSyncOn
-            ? 'Global Sync ON — drawings sync across tabs & windows (click to isolate this chart)'
-            : 'Global Sync OFF — independent chart (click to sync drawings globally)'}
+          {pill.tooltip.map((line, i) => (
+            <React.Fragment key={i}>
+              {i > 0 && <br />}
+              {i === 0 && pill.tooltip.length > 1 ? <strong>{line}</strong> : line}
+            </React.Fragment>
+          ))}
         </TooltipContent>
       </Tooltip>
 

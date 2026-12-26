@@ -257,7 +257,7 @@ export function settledPrefix(rows, tf, symbol = '') {
   return { rows: list.slice(0, n), end: list[n].time - 1 };
 }
 
-function isGlobalFxHolidayDay(dayIdx) {
+export function isGlobalFxHolidayDay(dayIdx) {
   const dt = new Date(dayIdx * DAY_MS);
   const m = dt.getUTCMonth() + 1;
   const d = dt.getUTCDate();
@@ -408,6 +408,128 @@ export function hasMissingTradingGap(prevMs, nextMs, tf, symbol = '') {
   return missed > Math.max(step * 6, 30 * 60_000);
 }
 
+// History gap rule (P0 history gaps, design D1). Missing trading units strictly between two bars:
+// New York trading days on 1m–4H, numeric custom minutes and D; trading weeks on W; trading
+// months on M. Weekends, the 17:00 break, Jan 1 and Dec 25 never count; crypto CFDs count every
+// calendar day. `connected` up to the suspect threshold, `suspect` below the hole threshold,
+// `hole` at or above it. The server verifies suspect gaps with FXCM; the Mac and the chart cut
+// only at holes. hasMissingTradingGap above stays the live-tail heal rule.
+export const GAP_THRESHOLDS = Object.freeze({
+  intraday: Object.freeze({ suspect: 2, hole: 10 }),
+  D: Object.freeze({ suspect: 2, hole: 10 }),
+  W: Object.freeze({ suspect: 1, hole: 2 }),
+  M: Object.freeze({ suspect: 1, hole: 6 }),
+});
+
+// 'D', 'W', 'M', 'intraday' (native minute timeframes and numeric custom minutes) or '' when the
+// timeframe is unknown.
+function gapUnitOf(tf) {
+  const tfStr = String(tf ?? '');
+  if (tfStr === 'D' || tfStr === 'W' || tfStr === 'M') return tfStr;
+  const mins = Object.hasOwn(TF_MINUTES, tfStr) ? TF_MINUTES[tfStr] : Number(tfStr);
+  return tfStr !== '' && Number.isFinite(mins) && mins > 0 ? 'intraday' : '';
+}
+
+// Mon–Fri day indexes in [0, n) (epoch day 0 is a Thursday). Prefix counts for a partial week
+// starting on Thursday: Thu, Fri count, Sat, Sun do not, Mon, Tue, Wed count.
+const WEEKDAY_PREFIX = [0, 1, 2, 2, 2, 3, 4];
+function weekdaysBefore(n) {
+  const q = Math.floor(n / 7);
+  return q * 5 + WEEKDAY_PREFIX[n - q * 7];
+}
+
+// Counted trading days with index in [lo, hi): every day for crypto CFDs, else Mon–Fri minus
+// Jan 1 and Dec 25. Closed form over weeks, then one holiday check per year in range.
+function tradingDaysBetween(lo, hi, crypto) {
+  if (!(hi > lo)) return 0;
+  if (crypto) return hi - lo;
+  let n = weekdaysBefore(hi) - weekdaysBefore(lo);
+  const y0 = new Date(lo * DAY_MS).getUTCFullYear();
+  const y1 = new Date((hi - 1) * DAY_MS).getUTCFullYear();
+  for (let y = y0; y <= y1; y++) {
+    for (const d of [Date.UTC(y, 0, 1) / DAY_MS, Date.UTC(y, 11, 25) / DAY_MS]) {
+      if (d < lo || d >= hi) continue;
+      const dow = new Date(d * DAY_MS).getUTCDay();
+      if (dow !== 0 && dow !== 6) n -= 1;
+    }
+  }
+  return n;
+}
+
+export function missingTradingUnits(prevMs, nextMs, tf, symbol = '') {
+  if (!Number.isFinite(prevMs) || !Number.isFinite(nextMs) || nextMs <= prevMs) return 0;
+  const unit = gapUnitOf(tf);
+  if (unit === 'W') return Math.max(0, nyTradingWeekIndex(nextMs) - nyTradingWeekIndex(prevMs) - 1);
+  if (unit === 'M') return Math.max(0, nyTradingMonthIndex(nextMs) - nyTradingMonthIndex(prevMs) - 1);
+  if (!unit) return 0;
+  return tradingDaysBetween(nyTradingDayIndex(prevMs) + 1, nyTradingDayIndex(nextMs), isCryptoSymbol(symbol));
+}
+
+export function classifyBarGap(prevMs, nextMs, tf, symbol = '') {
+  if (!Number.isFinite(prevMs) || !Number.isFinite(nextMs) || nextMs <= prevMs) return 'connected';
+  const unit = gapUnitOf(tf);
+  if (!unit) return 'connected';
+  const t = GAP_THRESHOLDS[unit];
+  const n = missingTradingUnits(prevMs, nextMs, tf, symbol);
+  return n >= t.hole ? 'hole' : n >= t.suspect ? 'suspect' : 'connected';
+}
+
+// Era helpers (design section 1). They expect rows sorted by time. classifyBarGap returns
+// `connected` for times that are not increasing or not finite, so bad input never cuts.
+// The Mac engine and the chart cut only at `hole`; suspect gaps stay joined.
+
+// Ascending rows split into eras at every `hole` between adjacent bars. [] for no rows.
+export function splitAtHoles(rows, tf, symbol = '') {
+  const list = Array.isArray(rows) ? rows : [];
+  const eras = [];
+  let start = 0;
+  for (let i = 1; i < list.length; i++) {
+    if (classifyBarGap(list[i - 1]?.time, list[i]?.time, tf, symbol) === 'hole') {
+      eras.push(list.slice(start, i));
+      start = i;
+    }
+  }
+  if (list.length) eras.push(list.slice(start));
+  return eras;
+}
+
+// The newest era of `rows`. When `end > 0` and the newest row does not connect to `end + 1`,
+// `end` is lowered to the newest row's time. `gap` describes the first hole met walking back from
+// the cursor: {gapFrom: newest bar time of the older side, gapBefore: first time of the kept era,
+// or end + 1 when nothing connects to the cursor, cls: 'hole'}, else null. `rows` is the input
+// array itself when nothing is cut.
+export function connectedSuffix(rows, { end = 0, tf, symbol = '' } = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (!list.length) return { rows: list, end, gap: null };
+  let gap = null;
+  let outEnd = end;
+  const newest = list[list.length - 1]?.time;
+  if (end > 0 && classifyBarGap(newest, end + 1, tf, symbol) === 'hole') {
+    gap = { gapFrom: newest, gapBefore: end + 1, cls: 'hole' };
+    outEnd = newest;
+  }
+  let i = list.length - 1;
+  while (i > 0 && classifyBarGap(list[i - 1]?.time, list[i]?.time, tf, symbol) !== 'hole') i--;
+  if (i > 0 && !gap) gap = { gapFrom: list[i - 1].time, gapBefore: list[i].time, cls: 'hole' };
+  return { rows: i > 0 ? list.slice(i) : list, end: outEnd, gap };
+}
+
+// Rows at or after `from` up to the first hole. When the first such row does not connect to
+// `from - 1`, the prefix is empty and `gapAfter` is that row's time; when a later hole stops the
+// prefix, `gapAfter` is the first time after it (where data resumes); else null. Without a
+// positive finite `from` the prefix starts at the first row.
+export function connectedPrefix(rows, { from, tf, symbol = '' } = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  const checkFrom = Number.isFinite(from) && from > 0;
+  let i = 0;
+  if (checkFrom) while (i < list.length && !(list[i]?.time >= from)) i++;
+  if (i >= list.length) return { rows: [], gapAfter: null };
+  if (checkFrom && classifyBarGap(from - 1, list[i].time, tf, symbol) === 'hole') return { rows: [], gapAfter: list[i].time };
+  let j = i + 1;
+  while (j < list.length && classifyBarGap(list[j - 1]?.time, list[j]?.time, tf, symbol) !== 'hole') j++;
+  return { rows: list.slice(i, j), gapAfter: j < list.length ? list[j].time : null };
+}
+
 // Start of the FXCM bucket after the one starting at `start` on a New York session timeframe
 // (120, 240, D, W, M). 2H/4H buckets never cross a trading-day start (see fxcmBucketTime).
 function nextNyBucketStart(start, tfStr) {
@@ -418,6 +540,17 @@ function nextNyBucketStart(start, tfStr) {
   }
   const nextDay = cachedNyTradingDayStartMs(nyTradingDayIndex(start) + 1);
   return tfStr === 'D' ? nextDay : Math.min(start + tfStepMs(tfStr), nextDay);
+}
+
+// End of the FXCM bar that contains `time`: the start of the next FXCM bucket. New York session
+// calendar for 120, 240, D, W and M (calendar months on M, DST-aware), UTC grid plus one step
+// otherwise (1m–1H and numeric custom minutes). NaN for a time that is not finite.
+export function fxcmPeriodEnd(time, tf) {
+  if (!Number.isFinite(time)) return NaN;
+  const tfStr = String(tf ?? '');
+  const start = fxcmBucketTime(time, tfStr);
+  if (['120', '240', 'D', 'W', 'M'].includes(tfStr)) return nextNyBucketStart(start, tfStr);
+  return start + tfStepMs(tfStr);
 }
 
 // Bucket-start function for one aggregation pass, equal to fxcmBucketTime(ms, tf). On the New

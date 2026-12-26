@@ -111,12 +111,18 @@ import {
   getActivePersistKey,
   isGlobalSyncEnabled,
   setGlobalSyncEnabled,
+  setActiveTabDrawingsSync,
   updateActiveTabMeta,
   createNewTabState,
   switchActiveTabState,
   closeTabState,
   openNewNoobChartWindow,
 } from './chart/global-sync.js';
+import {
+  initialLayoutSync,
+  shouldForceLayoutSync,
+  createDrawingsSyncPersistListener,
+} from './chart/drawings-sync-policy.js';
 import {
   loadProfile,
   getProfileInitials,
@@ -1153,6 +1159,16 @@ function watchCell(cell, currentVersion, fallbackSymbol = 'BINANCE:BTCUSDT') {
   });
 }
 
+// Desktop "sync all" may force layout drawings sync on only while Global Sync is on and the active
+// layout has no recorded 'off' choice (chart/drawings-sync-policy.js).
+function shouldForceActiveLayoutSync() {
+  return shouldForceLayoutSync({
+    desktop: Boolean(window.__ncSyncGuardInstalled),
+    globalSync: isGlobalSyncEnabled(),
+    layoutChoice: getActiveTab()?.drawingsSync,
+  });
+}
+
 function mountWorkspace(presetKey = 'focus', usePersist = true, overrides = {}) {
   const current = ++version;
   if (tickRaf) {
@@ -1219,8 +1235,17 @@ const scopedWorkspaceStorage = {
 };
 
   const tabPersistKey = getActivePersistKey();
-  const syncAll = Boolean(window.__ncSyncGuardInstalled && isGlobalSyncEnabled());
-  const initialDrawingsSync = syncAll || localStorage.getItem('noobchart_drawings_sync_off_v1') !== '1';
+  const initialDrawingsSync = initialLayoutSync({
+    desktop: Boolean(window.__ncSyncGuardInstalled),
+    globalSync: isGlobalSyncEnabled(),
+    layoutChoice: getActiveTab()?.drawingsSync,
+    legacyOff: localStorage.getItem('noobchart_drawings_sync_off_v1'),
+  });
+  // Detach the previous mount's listener before the new workspace applies its saved sync.
+  if (window.__ncDrawingsSyncPersistListener) {
+    window.removeEventListener('noobchart:drawings-sync-changed', window.__ncDrawingsSyncPersistListener);
+    window.__ncDrawingsSyncPersistListener = null;
+  }
   const activeTabInfo = getActiveTab();
   const initialPrimarySym = overrides.symbol || (tabPersistKey !== 'noobchart_workspace_v2' && activeTabInfo?.symbol ? activeTabInfo.symbol : primarySymbol);
   const initialPrimaryTf = overrides.timeframe || (tabPersistKey !== 'noobchart_workspace_v2' && activeTabInfo?.timeframe ? activeTabInfo.timeframe : preset.timeframe);
@@ -1258,19 +1283,17 @@ const scopedWorkspaceStorage = {
     providers: enhanceWorkspaceProviders(buildWorkspaceProviders()),
   });
   window.__ncActiveWorkspace = workspace;
-  if (syncAll) {
+  if (shouldForceActiveLayoutSync()) {
     if (localStorage.getItem('noobchart_drawings_sync_off_v1') === '1') localStorage.setItem('noobchart_drawings_sync_off_v1','0');
     if (workspace.sync.get('drawings') !== true) workspace.sync.set('drawings',true);
   }
-  if (window.__ncDrawingsSyncPersistListener) {
-    window.removeEventListener('noobchart:drawings-sync-changed', window.__ncDrawingsSyncPersistListener);
-  }
-  window.__ncDrawingsSyncPersistListener = (ev) => {
-    if (typeof ev?.detail?.active === 'boolean') {
-      if (window.__ncSyncGuardInstalled && !ev.detail.active && isGlobalSyncEnabled()) setGlobalSyncEnabled(false);
-      try { localStorage.setItem('noobchart_drawings_sync_off_v1', ev.detail.active ? '0' : '1'); } catch {}
-    }
-  };
+  // Only explicit user toggles persist the layout choice; Global Sync is never touched here.
+  window.__ncDrawingsSyncPersistListener = createDrawingsSyncPersistListener({
+    recordLayoutChoice: setActiveTabDrawingsSync,
+    writeLegacyOff: (value) => {
+      try { localStorage.setItem('noobchart_drawings_sync_off_v1', value); } catch {}
+    },
+  });
   window.addEventListener('noobchart:drawings-sync-changed', window.__ncDrawingsSyncPersistListener);
   const syncTimeframeFavorites = (dir = 'auto') => {
     if (!workspace || workspace.destroyed) return;
@@ -1419,7 +1442,7 @@ const scopedWorkspaceStorage = {
     if (sym) updateActiveTabMeta({ symbol: sym, timeframe: tf });
   });
   workspace.on('layout:changed', () => {
-    if (window.__ncSyncGuardInstalled && isGlobalSyncEnabled() && workspace.sync.get('drawings')!==true)
+    if (shouldForceActiveLayoutSync() && workspace.sync.get('drawings')!==true)
       workspace.sync.set('drawings',true);
     const fallbackSym = getFallbackSymbol(preset.cells, primarySymbol);
     const activeTf = safeActiveCell()?.chart?.market?.timeframe || preset.timeframe;
@@ -1671,7 +1694,7 @@ window.addEventListener('noobchart:global-sync-changed', ({detail}) => {
   if (!window.__ncSyncGuardInstalled || !detail?.active) return;
   queueMicrotask(() => {
     if (!workspace || workspace.destroyed || !isGlobalSyncEnabled()) return;
-    if (workspace.sync.get('drawings')!==true) workspace.sync.set('drawings',true);
+    if (shouldForceActiveLayoutSync() && workspace.sync.get('drawings')!==true) workspace.sync.set('drawings',true);
     workspace.persistNow?.();
   });
 });
@@ -1763,7 +1786,8 @@ window.__ncChartBridge = {
   isAtResetPosition: () => isChartAtResetPosition(workspace?.active?.chart),
   resetView: () => frameReadableView(workspace?.active?.chart),
   getGlobalSync: () => isGlobalSyncEnabled(),
-  setGlobalSync: (on) => setGlobalSyncEnabled(Boolean(on)),
+  setGlobalSync: (on) => setGlobalSyncEnabled(Boolean(on), true, 'user'),
+  getLayoutDrawingsSync: () => workspace?.sync?.get?.('drawings') === true,
   getTabsState: () => getTabsState(),
   newTab: () => {
     flushAllBeforeLeave();

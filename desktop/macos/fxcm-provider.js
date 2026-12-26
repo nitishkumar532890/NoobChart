@@ -40,14 +40,17 @@
     return cur?.open;
   }
   // Forming bar merged with the server bar for the same time: open from chooseLiveOpen, the client
-  // close kept, high and low widened to the server extremes, the larger volume. When the open moves,
-  // an extreme that only the old open set falls back to the close.
+  // close kept, high and low widened to the server extremes, the larger volume. When the open moves
+  // and `opts.streamed` holds the bids streamed into the bucket ({high, low}), the client side of
+  // high and low comes from those bids, so an extreme that only the old open set is dropped while
+  // every streamed bid stays covered. Without it the client high and low are kept.
   function reconcileLiveBar(cur,latest,closedPrev,step,opts){
     if(!cur)return latest?{...latest}:null;
     const open=chooseLiveOpen(cur,latest,closedPrev,step,opts);
-    const moved=open!==cur.open;
-    const curHigh=moved&&cur.high===cur.open?cur.close:cur.high;
-    const curLow=moved&&cur.low===cur.open?cur.close:cur.low;
+    const moved=open!==cur.open,streamed=opts?.streamed;
+    const useStreamed=moved&&Number.isFinite(streamed?.high)&&Number.isFinite(streamed?.low)&&streamed.high>=streamed.low;
+    const curHigh=useStreamed?streamed.high:cur.high;
+    const curLow=useStreamed?streamed.low:cur.low;
     const highs=[open,cur.close,curHigh,latest?.high].filter(v=>Number.isFinite(v));
     const lows=[open,cur.close,curLow,latest?.low].filter(v=>Number.isFinite(v));
     return {...(latest||cur),time:cur.time,open,high:Math.max(...highs),low:Math.min(...lows),close:cur.close,
@@ -96,12 +99,161 @@
       ?{bars:older.concat(rows),connected:true,needOlderFrom:null}
       :{bars:rows,connected:false,needOlderFrom:first-1};
   }
+  // New York session helpers, shared by the gap rule below and mountBackend. nyTradingMs shifts a
+  // UTC time so that a New York 17:00 session start falls on a UTC midnight.
+  const nyFmt=(()=>{try{return new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',hourCycle:'h23'})}catch{return null}})();
+  const nyOffsetCache=new Map();
+  function nyTradingMs(ms){
+    const hr=Math.floor(ms/3600000);
+    let offset=nyOffsetCache.get(hr);
+    if(offset===undefined){
+      if(!nyFmt)offset=2*3600000;
+      else{
+        const parts=nyFmt.formatToParts(new Date(hr*3600000));
+        let y=0,m=0,d=0,h=0;
+        for(const p of parts){
+          if(p.type==='year')y=+p.value;
+          else if(p.type==='month')m=+p.value;
+          else if(p.type==='day')d=+p.value;
+          else if(p.type==='hour')h=(+p.value)%24;
+        }
+        offset=Date.UTC(y,m-1,d,h)-hr*3600000+7*3600000;
+      }
+      if(nyOffsetCache.size>256)nyOffsetCache.delete(nyOffsetCache.keys().next().value);
+      nyOffsetCache.set(hr,offset);
+    }
+    return ms+offset;
+  }
+  function isCryptoTicker(symbol=''){
+    return /^(BTC|ETH|LTC|SOL|XRP|BCH|ADA|DOT|LINK|AVAX|DOGE|BNB|UNI|XLM|MATIC)/i.test(String(symbol||''));
+  }
+  // History gap rule: copies of missingTradingUnits, classifyBarGap and fxcmPeriodEnd in
+  // desktop/fxcm/canonical-bars.mjs (P0 history gaps, design D1), which this classic script cannot
+  // import. They accept the same tf inputs: native '1'..'240', 'D', 'W', 'M' and numeric custom
+  // minutes; other strings give 0 units and `connected`. Missing units strictly between two bars:
+  // New York trading days up to D (crypto every day, others Mon–Fri minus Jan 1 and Dec 25),
+  // trading weeks on W, trading months on M. Not called per tick.
+  const PURE_DAY_MS=86400000;
+  const PURE_TF_MINUTES={'1':1,'2':2,'3':3,'5':5,'15':15,'30':30,'60':60,'120':120,'240':240,D:1440,W:10080,M:43200};
+  const PURE_GAP_THRESHOLDS={intraday:{suspect:2,hole:10},D:{suspect:2,hole:10},W:{suspect:1,hole:2},M:{suspect:1,hole:6}};
+  const pureTfMinutes=tfStr=>Object.prototype.hasOwnProperty.call(PURE_TF_MINUTES,tfStr)?PURE_TF_MINUTES[tfStr]:Number(tfStr);
+  const pureTfStepMs=tf=>(PURE_TF_MINUTES[String(tf||'15')]||Number(tf)||15)*60000;
+  const pureNyDayIdx=ms=>Math.floor(nyTradingMs(ms)/PURE_DAY_MS);
+  const pureNyWeekIdx=ms=>Math.floor((pureNyDayIdx(ms)-3)/7);
+  const pureNyMonthIdx=ms=>{const d=new Date(nyTradingMs(ms));return d.getUTCFullYear()*12+d.getUTCMonth()};
+  function pureGapUnit(tf){
+    const tfStr=String(tf??'');
+    if(tfStr==='D'||tfStr==='W'||tfStr==='M')return tfStr;
+    const mins=pureTfMinutes(tfStr);
+    return tfStr!==''&&Number.isFinite(mins)&&mins>0?'intraday':'';
+  }
+  // Mon–Fri day indexes in [0, n); epoch day 0 is a Thursday.
+  const PURE_WEEKDAY_PREFIX=[0,1,2,2,2,3,4];
+  const pureWeekdaysBefore=n=>{const q=Math.floor(n/7);return q*5+PURE_WEEKDAY_PREFIX[n-q*7]};
+  function pureTradingDaysBetween(lo,hi,crypto){
+    if(!(hi>lo))return 0;
+    if(crypto)return hi-lo;
+    let n=pureWeekdaysBefore(hi)-pureWeekdaysBefore(lo);
+    const y0=new Date(lo*PURE_DAY_MS).getUTCFullYear(),y1=new Date((hi-1)*PURE_DAY_MS).getUTCFullYear();
+    for(let y=y0;y<=y1;y++){
+      for(const d of [Date.UTC(y,0,1)/PURE_DAY_MS,Date.UTC(y,11,25)/PURE_DAY_MS]){
+        if(d<lo||d>=hi)continue;
+        const dow=new Date(d*PURE_DAY_MS).getUTCDay();
+        if(dow!==0&&dow!==6)n-=1;
+      }
+    }
+    return n;
+  }
+  function missingTradingUnits(prevMs,nextMs,tf,symbol=''){
+    if(!Number.isFinite(prevMs)||!Number.isFinite(nextMs)||nextMs<=prevMs)return 0;
+    const unit=pureGapUnit(tf);
+    if(unit==='W')return Math.max(0,pureNyWeekIdx(nextMs)-pureNyWeekIdx(prevMs)-1);
+    if(unit==='M')return Math.max(0,pureNyMonthIdx(nextMs)-pureNyMonthIdx(prevMs)-1);
+    if(!unit)return 0;
+    return pureTradingDaysBetween(pureNyDayIdx(prevMs)+1,pureNyDayIdx(nextMs),isCryptoTicker(symbol));
+  }
+  function classifyBarGap(prevMs,nextMs,tf,symbol=''){
+    if(!Number.isFinite(prevMs)||!Number.isFinite(nextMs)||nextMs<=prevMs)return 'connected';
+    const unit=pureGapUnit(tf);
+    if(!unit)return 'connected';
+    const t=PURE_GAP_THRESHOLDS[unit],n=missingTradingUnits(prevMs,nextMs,tf,symbol);
+    return n>=t.hole?'hole':n>=t.suspect?'suspect':'connected';
+  }
+  function pureNyParts(ms){
+    let y=0,m=0,d=0,h=0;
+    for(const p of nyFmt.formatToParts(new Date(ms))){
+      if(p.type==='year')y=+p.value;
+      else if(p.type==='month')m=+p.value;
+      else if(p.type==='day')d=+p.value;
+      else if(p.type==='hour')h=(+p.value)%24;
+    }
+    return {y,m,d,h};
+  }
+  // UTC start (New York 17:00 of the previous calendar day) of New York trading day `dayIdx`.
+  function pureNyDayStartUncached(dayIdx){
+    const target=new Date(dayIdx*PURE_DAY_MS);
+    const prevEveUtc=Date.UTC(target.getUTCFullYear(),target.getUTCMonth(),target.getUTCDate()-1,17,0,0);
+    if(!nyFmt)return prevEveUtc+5*3600000;
+    const p=pureNyParts(prevEveUtc);
+    let exact=prevEveUtc+(prevEveUtc-Date.UTC(p.y,p.m-1,p.d,p.h));
+    const p2=pureNyParts(exact);
+    const diff=prevEveUtc-Date.UTC(p2.y,p2.m-1,p2.d,p2.h);
+    if(diff)exact+=diff;
+    return exact;
+  }
+  const pureNyDayStartCache=new Map();
+  function pureNyDayStart(dayIdx){
+    let start=pureNyDayStartCache.get(dayIdx);
+    if(start===undefined){
+      start=pureNyDayStartUncached(dayIdx);
+      if(pureNyDayStartCache.size>512)pureNyDayStartCache.delete(pureNyDayStartCache.keys().next().value);
+      pureNyDayStartCache.set(dayIdx,start);
+    }
+    return start;
+  }
+  // Start of the FXCM bucket containing `ms` (fxcmBucketTime in canonical-bars.mjs): New York
+  // session calendar on D, W and M, New York 17:00 grid on 120 and 240, UTC grid otherwise.
+  function pureFxcmBucketTime(ms,tfStr){
+    if(tfStr==='D')return pureNyDayStart(pureNyDayIdx(ms));
+    if(tfStr==='W')return pureNyDayStart(pureNyWeekIdx(ms)*7+3);
+    if(tfStr==='M'){
+      const idx=pureNyMonthIdx(ms);
+      const prevLast=new Date(Date.UTC(Math.floor(idx/12),idx%12,0));
+      return pureNyDayStart(Math.floor(prevLast.getTime()/PURE_DAY_MS)+1);
+    }
+    const mins=pureTfMinutes(tfStr);
+    if(!Number.isFinite(mins)||!(mins>0))return ms;
+    const step=mins*60000;
+    if(tfStr==='120'||tfStr==='240'){
+      const dayStart=pureNyDayStart(pureNyDayIdx(ms));
+      return dayStart+Math.floor((ms-dayStart)/step)*step;
+    }
+    return Math.floor(ms/step)*step;
+  }
+  // End of the FXCM bar that contains `time`: the start of the next FXCM bucket (calendar months
+  // on M, DST-aware). NaN for a time that is not finite.
+  function fxcmPeriodEnd(time,tf){
+    if(!Number.isFinite(time))return NaN;
+    const tfStr=String(tf??'');
+    const start=pureFxcmBucketTime(time,tfStr);
+    if(tfStr==='W')return pureNyDayStart((pureNyWeekIdx(start)+1)*7+3);
+    if(tfStr==='M'){
+      const idx=pureNyMonthIdx(start)+1;
+      return pureNyDayStart(Date.UTC(Math.floor(idx/12),idx%12,1)/PURE_DAY_MS);
+    }
+    if(tfStr==='D'||tfStr==='120'||tfStr==='240'){
+      const nextDay=pureNyDayStart(pureNyDayIdx(start)+1);
+      return tfStr==='D'?nextDay:Math.min(start+pureTfStepMs(tfStr),nextDay);
+    }
+    return start+pureTfStepMs(tfStr);
+  }
   // Read-only for tests and diagnostics. A second load of this script returns at the guard above;
   // the own-property check also keeps a reset guard flag from throwing on the non-configurable slot.
   if(!Object.prototype.hasOwnProperty.call(window,'__ncFxcmPure')){
     try{
       Object.defineProperty(window,'__ncFxcmPure',{
-        value:Object.freeze({startLiveBar,chooseLiveOpen,reconcileLiveBar,patchClosedBars,mergeHealedSeries}),
+        value:Object.freeze({startLiveBar,chooseLiveOpen,reconcileLiveBar,patchClosedBars,mergeHealedSeries,
+          missingTradingUnits,classifyBarGap,fxcmPeriodEnd}),
         writable:false,configurable:false,enumerable:false,
       });
     }catch{}
@@ -126,6 +278,204 @@
   const escapeXml=s=>String(s||'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   const catalog=new Map(), quotes=new Map(), subs=new Map(), heads=new Map(), delivered=new Map();
   const barMemo=new Map(), noDataMemo=new Map(), lastBarFallback=new Map(), liveReady=new Set(), keyEmitAt=new Map(), subscribedAt=new Map();
+  // Bids streamed into the forming bar that a reconcile follows: subscription key -> {time, high, low}.
+  // Kept apart from the bar so the provisional open never counts as a bid. Started by push() on a
+  // client-built rollover, widened in O(1) per same-bucket tick, ignored when `time` differs from the
+  // head, dropped with the subscription.
+  const streamedRange=new Map();
+  const noteStreamed=(key,time,bid,start)=>{
+    const r=streamedRange.get(key);
+    if(start){streamedRange.set(key,{time,high:bid,low:bid});return}
+    if(!r||r.time!==time)return;
+    if(bid>r.high)r.high=bid;
+    if(bid<r.low)r.low=bid;
+  };
+  const streamedFor=(key,time)=>{const r=streamedRange.get(key);return r&&r.time===time?{high:r.high,low:r.low}:undefined};
+  // Gap marks: 'SYMBOL:TF' of the FXCM base series -> {gapFrom, gapBefore, gapAfter, at}. FXCM has no
+  // bar strictly between gapFrom and the resume time: gapBefore from to-anchored answers (oldest bar
+  // that connects to newer history, or to + 1), gapAfter from forward answers (where data resumes).
+  // For a forward hole with no prefix, gapFrom is from - 1. Custom timeframes share the mark of their
+  // base series (spec.baseTf), because their requests and gap fields are on the base series.
+  // Memory only, 10-minute TTL, at most 256 entries (oldest dropped). Pending answers are ignored.
+  const GAP_MARK_TTL=600000, GAP_MARK_MAX=256, gapMarks=new Map();
+  const gapNum=v=>{if(v==null||v==='')return undefined;const n=Number(v);return Number.isFinite(n)&&n>0?n:undefined;};
+  const gapMarkEnd=m=>Math.max(m.gapBefore||0,m.gapAfter||0);
+  function gapMarkKey(symbol,tf){
+    const t=String(tf??'');
+    const spec=nativeTfSet.has(t)?null:parseTf(t,String(symbol||'').toUpperCase());
+    return String(symbol||'').toUpperCase()+':'+(spec?spec.baseTf:t);
+  }
+  // Live mark for a symbol and an FXCM timeframe (native or custom spec), or undefined.
+  function gapMarkFor(symbol,tf){
+    const k=gapMarkKey(symbol,tf),m=gapMarks.get(k);
+    if(!m)return undefined;
+    if(Date.now()-m.at>=GAP_MARK_TTL){gapMarks.delete(k);return undefined;}
+    return {...m};
+  }
+  function noteGap(symbol,tf,res,anchor,fromNum){
+    if(res?.phase!=='ready'||res.pending)return;
+    const k=gapMarkKey(symbol,tf);
+    let newest=0;
+    const raw=Array.isArray(res.bars)?res.bars:[];
+    const prev=gapMarkFor(symbol,tf);
+    // Bars inside a marked range mean FXCM filled it: drop the mark.
+    if(prev&&raw.some(b=>Number.isFinite(b?.time)&&b.time>prev.gapFrom&&b.time<gapMarkEnd(prev)))gapMarks.delete(k);
+    let lo,before,after;
+    if(anchor==='from'){
+      after=gapNum(res.gapAfter);
+      if(after==null)return;
+      for(const b of raw)if(Number.isFinite(b?.time)&&b.time>newest)newest=b.time;
+      lo=newest>0?newest:fromNum>0?fromNum-1:undefined;
+    }else{
+      before=gapNum(res.gapBefore);lo=gapNum(res.gapFrom);
+      if(before==null)return;
+    }
+    if(lo==null||lo>=(before??after))return;
+    const cur=gapMarks.get(k);
+    const hi=before??after;
+    const max=(a,b)=>a==null?b:b==null?a:Math.max(a,b);
+    const mark=cur&&lo<gapMarkEnd(cur)&&cur.gapFrom<hi
+      ?{gapFrom:Math.min(lo,cur.gapFrom),gapBefore:max(cur.gapBefore,before),gapAfter:max(cur.gapAfter,after),at:Date.now()}
+      :{gapFrom:lo,gapBefore:before,gapAfter:after,at:Date.now()};
+    gapMarks.delete(k);
+    gapMarks.set(k,mark);
+    while(gapMarks.size>GAP_MARK_MAX)gapMarks.delete(gapMarks.keys().next().value);
+  }
+  // Last forward answer per base series ('SYMBOL:TF', as gapMarkKey): kept only when it was noData
+  // without gapAfter over a range that reached now (open end, or `to` within a minute of now), which
+  // __ncSeriesForwardEnd reports as the live edge. Any other ready answer clears it. Memory only,
+  // 2-minute TTL (new bars form at the live edge), at most 256 entries. Pending answers are ignored.
+  const FWD_END_TTL=120000, fwdEnds=new Map();
+  function noteForward(symbol,tf,res,fromNum,toNum){
+    if(res?.phase!=='ready'||res.pending||!(fromNum>0))return;
+    const k=gapMarkKey(symbol,tf);
+    fwdEnds.delete(k);
+    const empty=!(Array.isArray(res.bars)&&res.bars.length);
+    if(!empty||!res.noData||gapNum(res.gapAfter)!=null)return;
+    if(toNum>0&&toNum<Date.now()-60000)return;
+    fwdEnds.set(k,{from:fromNum,at:Date.now()});
+    while(fwdEnds.size>GAP_MARK_MAX)fwdEnds.delete(fwdEnds.keys().next().value);
+  }
+  // Series hooks for the Vela build patches and tv-replay.js (P0 design section 10). Keys are Vela
+  // cache keys `provider|TICKER|tf[|session]`. Only this provider's keys are answered; any other key
+  // goes to the hook that was installed before (or gets undefined). An FXCM key with a timeframe
+  // parseTf rejects also gets undefined, so the patched code falls back to the vendored behavior.
+  //   __ncSeriesGap(key, a, b)        -> 'connected' | 'suspect' | 'hole'
+  //   __ncSeriesForwardEnd(key, after) -> {reason:'hole', resumeAt} | {reason:'live-edge'} | undefined
+  //   __ncSeriesBarEnd(key, time)      -> period end in ms (start of the next bucket)
+  // Custom specs use their unit: minutes as intraday, D, W and MO multiples as D, W and M. For a
+  // multiple of more than one unit, the gap is measured from the end of the earlier bar, so adjacent
+  // buckets stay connected. Each call is O(1) apart from cached New York calendar lookups.
+  const seriesHookMemo=new Map();
+  function seriesHookSpec(key,prov){
+    const s=String(key??'');
+    const hit=seriesHookMemo.get(s);
+    if(hit)return hit;
+    const parts=s.split('|');
+    let out={own:false};
+    if(parts.length>=3&&parts[0].toLowerCase()===prov){
+      const ticker=String(parts[1]||'').trim().toUpperCase();
+      const spec=ticker?parseTf(parts[2],ticker):null;
+      out={own:true,spec:null};
+      if(spec){
+        const unitTf=spec.unit==='MO'?'M':spec.unit==='W'||spec.unit==='D'?spec.unit:spec.canonical;
+        out={own:true,ticker,spec,custom:!spec.native,unitTf,multi:!spec.native&&spec.unit!=='M'&&spec.count>1,
+          crypto:isCryptoTicker(ticker),headKey:ticker+':'+spec.canonical,baseHeadKey:ticker+':'+spec.baseTf};
+      }
+    }
+    seriesHookMemo.set(s,out);
+    if(seriesHookMemo.size>128)seriesHookMemo.delete(seriesHookMemo.keys().next().value);
+    return out;
+  }
+  // End of the custom bar that contains `time`: the start of the next custom bucket. MO multiples end
+  // where the group's last FXCM month ends. Other units take the smallest bucket start after the
+  // bar's start that customBucketTime produces: probe one bucket plus a DST slack later, then step
+  // back one bucket start at a time while an earlier one still follows the bar's start, so a short
+  // last bucket of the New York day (100m, 420m) is not skipped. Without any later start in range,
+  // the end is start + bucket. Intraday buckets of non-crypto symbols never end after the New York
+  // 17:00 day end, so a bucket cut short by the session close ends there. At most 8 probes.
+  function customPeriodEnd(time,h){
+    const spec=h.spec;
+    if(spec.unit==='MO'){
+      const g=Math.floor(fxcmMonthIdx(time)/spec.count)*spec.count+spec.count;
+      return pureNyDayStart(Date.UTC(Math.floor(g/12),g%12,1)/PURE_DAY_MS);
+    }
+    const start=customBucketTime(time,spec,h.ticker);
+    if(!Number.isFinite(start))return NaN;
+    const lenEnd=start+spec.bucketMs,slack=Math.min(3*3600000,spec.bucketMs/2);
+    let end=lenEnd,next=customBucketTime(lenEnd+slack,spec,h.ticker);
+    if(Number.isFinite(next)&&next>start&&next<=lenEnd+slack){
+      for(let i=0;i<8;i++){
+        const prev=customBucketTime(next-1,spec,h.ticker);
+        if(!(Number.isFinite(prev)&&prev>start&&prev<next))break;
+        next=prev;
+      }
+      end=next;
+    }
+    if(spec.unit==='M'&&!h.crypto)end=Math.min(end,pureNyDayStart(pureNyDayIdx(start)+1));
+    return end>time?end:lenEnd;
+  }
+  function seriesBarEnd(h,time){
+    return h.custom?customPeriodEnd(time,h):fxcmPeriodEnd(time,h.spec.canonical);
+  }
+  function seriesGap(h,a,b){
+    let from=a;
+    if(h.multi&&Number.isFinite(a)&&Number.isFinite(b)&&b>a){
+      const end=customPeriodEnd(a,h);
+      if(Number.isFinite(end)&&end>a)from=Math.min(end-1,b);
+    }
+    // Exact fast path without calendar lookups: under 47 h no two whole trading days can be missing,
+    // under 6 days no whole week, under 27 days no whole month (DST moves the shift by at most 1 h).
+    const span=b-from;
+    if(span>=0&&span<(h.unitTf==='W'?6*PURE_DAY_MS:h.unitTf==='M'?27*PURE_DAY_MS:47*3600000))return 'connected';
+    return classifyBarGap(from,b,h.unitTf,h.ticker);
+  }
+  function seriesForwardEnd(h,after){
+    if(!Number.isFinite(after))return undefined;
+    const mark=gapMarkFor(h.ticker,h.spec.canonical);
+    if(mark){
+      const resumeAt=gapMarkEnd(mark);
+      if(resumeAt>after&&after>=mark.gapFrom)return {reason:'hole',resumeAt};
+    }
+    let headTime=heads.get(h.headKey)?.time;
+    if(!Number.isFinite(headTime)&&h.custom){
+      const base=heads.get(h.baseHeadKey)?.time;
+      if(Number.isFinite(base))headTime=customBucketTime(base,h.spec,h.ticker);
+    }
+    if(Number.isFinite(headTime)&&after>=headTime)return {reason:'live-edge'};
+    const k=gapMarkKey(h.ticker,h.spec.canonical),fwd=fwdEnds.get(k);
+    if(fwd){
+      if(Date.now()-fwd.at>=FWD_END_TTL)fwdEnds.delete(k);
+      else if(fwd.from<=after+1)return {reason:'live-edge'};
+    }
+    return undefined;
+  }
+  // Installed once per window and provider: a second call (or a second load of this script) finds
+  // its own flag on the current hook and keeps it.
+  function installSeriesHooks(){
+    const prov=cfg.prefix.slice(0,-1).toLowerCase();
+    const make=(name,answer)=>{
+      const prev=window[name];
+      if(typeof prev==='function'&&prev.__ncSeriesHookOwner===prov)return;
+      const chained=typeof prev==='function'?prev:null;
+      const hook=function(key,...args){
+        const h=seriesHookSpec(key,prov);
+        if(!h.own)return chained?chained.call(this,key,...args):undefined;
+        if(!h.spec)return undefined;
+        try{return answer(h,...args)}catch{return undefined}
+      };
+      Object.defineProperty(hook,'__ncSeriesHookOwner',{value:prov});
+      window[name]=hook;
+    };
+    make('__ncSeriesGap',(h,a,b)=>seriesGap(h,Number(a),Number(b)));
+    make('__ncSeriesForwardEnd',(h,after)=>seriesForwardEnd(h,Number(after)));
+    make('__ncSeriesBarEnd',(h,time)=>{
+      const t=Number(time);
+      if(!Number.isFinite(t))return undefined;
+      const end=seriesBarEnd(h,t);
+      return Number.isFinite(end)&&end>t?end:undefined;
+    });
+  }
   const dailyRefs=new Map(), dailyInflight=new Set();
   let barFallbackCount=0, warmTimer=0, warmQueue=[], warmKey='';
   const tfs=['1','2','3','5','15','30','60','120','240','D','W','M'];
@@ -209,29 +559,7 @@
     }catch{return [];}
   }
   const hours=window.__ncW2Calendar;
-  const nyFmt=(()=>{try{return new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',hourCycle:'h23'})}catch{return null}})();
-  const nyOffsetCache=new Map();
-  function nyTradingMs(ms){
-    const hr=Math.floor(ms/3600000);
-    let offset=nyOffsetCache.get(hr);
-    if(offset===undefined){
-      if(!nyFmt)offset=2*3600000;
-      else{
-        const parts=nyFmt.formatToParts(new Date(hr*3600000));
-        let y=0,m=0,d=0,h=0;
-        for(const p of parts){
-          if(p.type==='year')y=+p.value;
-          else if(p.type==='month')m=+p.value;
-          else if(p.type==='day')d=+p.value;
-          else if(p.type==='hour')h=(+p.value)%24;
-        }
-        offset=Date.UTC(y,m-1,d,h)-hr*3600000+7*3600000;
-      }
-      if(nyOffsetCache.size>256)nyOffsetCache.delete(nyOffsetCache.keys().next().value);
-      nyOffsetCache.set(hr,offset);
-    }
-    return ms+offset;
-  }
+  // nyTradingMs is defined above the pure helpers' export (shared with the gap rule).
   const fxcmMonthIdx=ms=>{const d=new Date(nyTradingMs(ms));return d.getUTCFullYear()*12+d.getUTCMonth()};
   const fxcmDayIdx=ms=>Math.floor(nyTradingMs(ms)/86400000);
   const fxcmWeekIdx=ms=>Math.floor((nyTradingMs(ms)+86400000-345600000)/604800000);
@@ -434,9 +762,7 @@
     const d=new Date(ms),dow=d.getUTCDay(),hr=d.getUTCHours(),min=d.getUTCMinutes();
     return (dow===5&&hr>=22)||dow===6||(dow===0&&(hr<21||(hr===21&&min<55)));
   }
-  function isCryptoTicker(symbol=''){
-    return /^(BTC|ETH|LTC|SOL|XRP|BCH|ADA|DOT|LINK|AVAX|DOGE|BNB|UNI|XLM|MATIC)/i.test(String(symbol||''));
-  }
+  // isCryptoTicker is defined above the pure helpers' export (shared with the gap rule).
   function missedWeekdayTradingMs(prevMs,nextMs){
     if(!Number.isFinite(prevMs)||!Number.isFinite(nextMs)||nextMs<=prevMs)return 0;
     let t=prevMs,missed=0;
@@ -575,6 +901,14 @@
       type,timezone:session?.timezone||'America/New_York',session:session?.session||'1700-1700',volume:true};
   }
   function brokerTag(){return cfg.tag;}
+  // Request-scoped results (to>0 or from-anchored) never change the provider phase.
+  // Live results set it only for provider-level phases; request-level ones (timeout, invalid) are ignored.
+  const PROVIDER_PHASES=new Set(['unpaired','offline','keychain-error','session-failed','launch-failed','connecting','loading']);
+  function notePhase(res,scoped){
+    const next=res?.phase;
+    if(scoped||!next||next==='ready'||!PROVIDER_PHASES.has(next))return;
+    phase=next;attach();
+  }
   let lastAttach=0;
   function attach(){
     lastAttach=Date.now();
@@ -1138,7 +1472,7 @@
         // Keep bids received during the round trip. The open comes from the server bar only when FXCM
         // confirmed it (volume > 0), else from the official previous close.
         const step=['D','W','M'].includes(tf)?Infinity:tfStepMs(tf);
-        const corrected=reconcileLiveBar(cur,latest,bars.at(-2),step,{equity:isEquityTicker(symbol)});
+        const corrected=reconcileLiveBar(cur,latest,bars.at(-2),step,{equity:isEquityTicker(symbol),streamed:streamedFor(key,cur.time)});
         const memo=barMemo.get(key+':0');
         if(memo)rememberMemo(key+':0',cleanBars(memo.rows.concat(bars),tf,symbol),memo.complete);
         updateTail(key,corrected);
@@ -1172,7 +1506,7 @@
         if(Number(latest.volume||0)===0&&cur.close>0&&Math.abs(latest.close-cur.close)/cur.close>0.30){retry=true;return}
         // Same open rule as reconcile(); day, week and month buckets always connect.
         const step=spec.unit==='M'?spec.bucketMs:Infinity;
-        const corrected=reconcileLiveBar(cur,latest,bars.at(-2),step,{equity:isEquityTicker(symbol)});
+        const corrected=reconcileLiveBar(cur,latest,bars.at(-2),step,{equity:isEquityTicker(symbol),streamed:streamedFor(key,cur.time)});
         const memo=barMemo.get(key+':0');
         if(memo)rememberMemo(key+':0',cleanBars(memo.rows.concat(bars),spec.canonical,symbol),memo.complete);
         updateTail(key,corrected);
@@ -1299,6 +1633,7 @@
           const follows=nextBucket-prev.time===spec.bucketMs;
           const nextBar=startLiveBar(isEquityTicker(symbol)&&!follows?null:prev,q.bid,nextBucket);
           updateTail(key,nextBar);delivered.set(key,q.seq);lastEmitAt=now;keyEmitAt.set(key,now);
+          noteStreamed(key,nextBucket,q.bid,true);
           reconcileCustom(key,symbol,spec,nextBucket);
           for(const fn of set)try{fn({...nextBar})}catch{}
           queueSettle(symbol,tf,settleSeries(symbol,tf,[prev,nextBar]));
@@ -1322,6 +1657,7 @@
         ?{...prev,close:q.bid,high:Math.max(prev.high,q.bid),low:Math.min(prev.low,q.bid)}
         :{time:nextTime,open,high:Math.max(open,q.bid),low:Math.min(open,q.bid),close:q.bid,volume:0};
       updateTail(key,bar);delivered.set(key,q.seq);lastEmitAt=Date.now();keyEmitAt.set(key,lastEmitAt);
+      noteStreamed(key,nextTime,q.bid,!sameBar);
       if(!sameBar)reconcile(key,symbol,tf,nextTime);
       for(const fn of set)try{fn({...bar})}catch{}
       if(!sameBar)queueSettle(symbol,tf,settleSeries(symbol,tf,[prev,bar]));
@@ -1400,9 +1736,10 @@
         return slice;
       }
     }
-    if(toNum>0&&fromNum===0&&anchor==='to'){
-      const eKey=memoKey+':'+reqLimit;
-      const eAt=noDataMemo.get(eKey);
+    // noDataMemo keys carry the anchor, so a forward noData never answers a to-anchored request.
+    const noDataKey=memoKey+':'+anchor+':'+fromNum+':'+reqLimit;
+    if((toNum>0&&fromNum===0&&anchor==='to')||(anchor==='from'&&fromNum>0)){
+      const eAt=noDataMemo.get(noDataKey);
       if(eAt&&Date.now()-eAt<300000)return [];
     }
     const key=symbol+':'+tf;
@@ -1423,7 +1760,9 @@
         if(left)opening.set(symbol,left);else opening.delete(symbol);
       }
     }
-    if(res?.phase&&res.phase!=='ready'){phase=res.phase;attach();}
+    notePhase(res,toNum>0||anchor==='from');
+    noteGap(symbol,tf,res,anchor,fromNum);
+    if(anchor==='from')noteForward(symbol,tf,res,fromNum,toNum);
     let rows=cleanBars(res?.bars||[],tf,symbol);
     const liveQ=quotes.get(symbol);
     if(liveQ?.bid>0&&rows.length<=2){
@@ -1461,8 +1800,11 @@
       }
     }
     if(tf==='D'&&liveTail&&rows.length)recordDailyRef(symbol,rows);
-    if(res?.phase==='ready'&&res.noData&&!rows.length&&toNum>0&&!fromNum&&anchor==='to'){
-      noDataMemo.set(memoKey+':'+reqLimit,Date.now());
+    // Forward noData is remembered only when it is definite: a hole (gapAfter) or a range that ended
+    // more than a day ago. An open forward range near now may gain bars within minutes.
+    const fwdNoDataFinal=anchor==='from'&&fromNum>0&&(gapNum(res?.gapAfter)!=null||(toNum>0&&toNum<Date.now()-86400000));
+    if(res?.phase==='ready'&&res.noData&&!res.pending&&!rows.length&&((toNum>0&&!fromNum&&anchor==='to')||fwdNoDataFinal)){
+      noDataMemo.set(noDataKey,Date.now());
       if(noDataMemo.size>48)noDataMemo.delete(noDataMemo.keys().next().value);
     }
     if(liveTail&&rows.length&&!tailIsStaleCliff){
@@ -1553,7 +1895,9 @@
       for(let i=0;i<maxRounds&&!signal?.aborted;i++){
         const p={symbol,tf:spec.baseTf,from:String(cursorFrom),to:String(endBound),limit:'1500',anchor:'from'};
         const res=await call('bars',p);
-        if(res?.phase&&res.phase!=='ready'){phase=res.phase;attach();}
+        notePhase(res,toNum>0||anchor==='from');
+        noteGap(symbol,spec.baseTf,res,'from',cursorFrom);
+        noteForward(symbol,spec.baseTf,res,cursorFrom,endBound);
         let chunk=cleanBars(res?.bars||[],spec.baseTf,symbol);
         if(spec.baseTf==='M'&&chunk.length)chunk=await repairMonthlyGaps(symbol,chunk);
         if(!chunk.length)break;
@@ -1573,7 +1917,8 @@
       const p={symbol,tf:spec.baseTf,to:String(cursor),limit:String(chunkWant)};
       if(fromNum>0&&i===0)p.from=String(fromNum);
       const res=await call('bars',p);
-      if(res?.phase&&res.phase!=='ready'){phase=res.phase;attach();}
+      notePhase(res,toNum>0||anchor==='from');
+      noteGap(symbol,spec.baseTf,res,'to',0);
       let chunk=cleanBars(res?.bars||[],spec.baseTf,symbol);
       if(spec.baseTf==='M'&&chunk.length)chunk=await repairMonthlyGaps(symbol,chunk);
       if(!chunk.length){exhausted=true;break;}
@@ -1771,7 +2116,7 @@
       schedule(0);
       return ()=>{
         const set=subs.get(key);set?.delete(cb);
-        if(!set?.size){const st=staleHealTimers.get(key);if(st)clearTimeout(st);staleHealTimers.delete(key);staleHealTries.delete(key);rolling.delete(key);retryAfter.delete(key);subs.delete(key);liveReady.delete(key);heads.delete(key);delivered.delete(key);keyEmitAt.delete(key);subscribedAt.delete(key);settleQueue.delete(key);}
+        if(!set?.size){const st=staleHealTimers.get(key);if(st)clearTimeout(st);staleHealTimers.delete(key);staleHealTries.delete(key);rolling.delete(key);retryAfter.delete(key);subs.delete(key);liveReady.delete(key);heads.delete(key);streamedRange.delete(key);delivered.delete(key);keyEmitAt.delete(key);subscribedAt.delete(key);settleQueue.delete(key);}
       };
     }
   };
@@ -1942,6 +2287,7 @@
   for(const ev of ['noobchart:workspace-mounted','noobchart:tabs-changed','DOMContentLoaded','noobchart:watchlist-mount'])
     window.addEventListener(ev,()=>{attach();schedule(60)});
   document.addEventListener('visibilitychange',()=>schedule(0));
+  installSeriesHooks();
   window.__w2fxDebug=window.__w2fxDebug||{};
   window.__w2fxDebug[cfg.id]=()=>({phase,seq,failStreak,subs:[...subs.keys()],liveReady:[...liveReady],heads:[...heads.entries()].map(([k,b])=>[k,b.time,b.close]),lastPollAt,lastEmitAt});
   schedule(cfg.primary?100:600);

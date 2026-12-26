@@ -31,6 +31,7 @@ export interface NoobChartBridge {
   resetView?: () => boolean | void;
   getGlobalSync?: () => boolean;
   setGlobalSync?: (enabled: boolean) => boolean;
+  getLayoutDrawingsSync?: () => boolean;
   getTabsState?: () => {
     activeTabId: string;
     nextIndex?: number;

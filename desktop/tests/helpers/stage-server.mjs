@@ -10,8 +10,10 @@
 //   after(() => staged.cleanup());
 //   const db = staged.openDb(); // ':memory:' candle store, closed by cleanup()
 //
-// `repair-candles.mjs` is staged and imported only when it exists. It must not run its CLI on
-// import (guard `main()` with an `import.meta.url` vs `process.argv[1]` check).
+// `repair-candles.mjs` and `gap-report.mjs` are staged and imported only when they exist. Neither
+// may run its CLI on import (guard `main()` with an `import.meta.url` vs `process.argv[1]` check).
+// When a file is absent, its module and path fields (`repair`/`repairPath`,
+// `gapReport`/`gapReportPath`) are null.
 import { mkdtemp, copyFile, rm, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -23,6 +25,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../.
 const SERVER_FILES = Object.freeze([
   ['azure-fxcm/candle-db.mjs', true],
   ['azure-fxcm/repair-candles.mjs', false],
+  ['azure-fxcm/gap-report.mjs', false],
   ['desktop/fxcm/canonical-bars.mjs', true],
   ['desktop/fxcm/calendar-history.mjs', true],
   ['desktop/fxcm/altare-months.mjs', true],
@@ -78,6 +81,7 @@ export async function stageServer() {
       importStaged('altare-months.mjs'),
     ]);
     const repair = staged.has('repair-candles.mjs') ? await importStaged('repair-candles.mjs') : null;
+    const gapReport = staged.has('gap-report.mjs') ? await importStaged('gap-report.mjs') : null;
 
     // Opens an in-memory candle store from the staged candle-db. Closed by cleanup().
     function openDb() {
@@ -95,6 +99,8 @@ export async function stageServer() {
       altareMonths,
       repair,
       repairPath: repair ? path.join(dir, 'repair-candles.mjs') : null,
+      gapReport,
+      gapReportPath: gapReport ? path.join(dir, 'gap-report.mjs') : null,
       importStaged,
       openDb,
       cleanup,

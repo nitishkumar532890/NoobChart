@@ -1058,10 +1058,19 @@
     try { return new Date(ms).toLocaleDateString('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' }); }
     catch { return ''; }
   };
+  // Day-precision variant of fmtShortDate (same en-US / UTC convention), e.g. "Mar 18, 2026".
+  const fmtDayDate = ms => {
+    if (!Number.isFinite(ms) || ms <= 0) return '';
+    try { return new Date(ms).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }); }
+    catch { return ''; }
+  };
   function installLoadingStatus(chart, r) {
     if (!chart?.on || typeof document === 'undefined' || !r?.wrapper?.closest) return;
     ensureStatusStyles();
     let showTimer = 0, fadeTimer = 0, watchdog = 0, genesisKey = '';
+    // True while the pill shows the Replay forward-stall notice, so only that notice is
+    // dismissed when bars resume (replay:queue) or Replay ends.
+    let stallShown = false;
     const hostOf = () => r.wrapper.closest('.vela-cell') || r.wrapper.parentElement;
     function getPill() {
       const host = hostOf();
@@ -1078,11 +1087,13 @@
     }
     function hide() {
       clearTimeout(showTimer); clearTimeout(fadeTimer); clearTimeout(watchdog);
+      stallShown = false;
       const el = getPill();
       if (el) el.hidden = true;
     }
-    function show({ text, spin = false, subtle = false, warn = false, empty = false, retry = false, autoMs = 0 }) {
+    function show({ text, spin = false, subtle = false, warn = false, empty = false, retry = false, autoMs = 0, onRetry = null }) {
       clearTimeout(fadeTimer);
+      stallShown = false;
       const el = getPill();
       if (!el) return;
       el.className = 'nc-w2-pill' + (subtle ? ' is-subtle' : '') + (warn ? ' is-warn' : '') + (empty ? ' is-empty' : '');
@@ -1102,7 +1113,8 @@
         btn.textContent = 'Retry';
         btn.onclick = () => {
           hide();
-          void chart.setMarket?.({ force: true, symbol: chart.market?.symbol, timeframe: chart.market?.timeframe });
+          if (typeof onRetry === 'function') onRetry();
+          else void chart.setMarket?.({ force: true, symbol: chart.market?.symbol, timeframe: chart.market?.timeframe });
         };
         el.appendChild(btn);
       }
@@ -1144,6 +1156,28 @@
     chart.on('replay:unavailable', () => {
       show({ text: 'Historical data unavailable at that date', warn: true, autoMs: 3400 });
     });
+    // Replay forward loading paused (FXCM keys; emitted once per stall). Static notice, no
+    // animation; it replaces any earlier pill content, so stalls never stack.
+    chart.on('replay:forward-stalled', ({ reason, cursorTime } = {}) => {
+      if (reason === 'no-data') {
+        const date = fmtDayDate(Number(cursorTime));
+        show({ text: (date ? 'No FXCM data after ' + date : 'No FXCM data ahead') + ' · Replay paused', warn: true });
+      } else {
+        show({
+          text: 'Replay paused · the next bars did not load',
+          warn: true,
+          retry: true,
+          onRetry: () => {
+            try { void Promise.resolve(chart.replay?.retryForward?.()).catch(() => {}); } catch {}
+          },
+        });
+      }
+      stallShown = true;
+    });
+    const clearStall = () => { if (stallShown) hide(); };
+    chart.on('replay:queue', clearStall);
+    chart.on('replay:start', clearStall);
+    chart.on('replay:end', clearStall);
   }
 
   // Runtime TradingView session-breaks polish: eliminates Weekly/Daily double lines

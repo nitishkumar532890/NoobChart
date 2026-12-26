@@ -115,6 +115,27 @@ const FLAG_LABELS: Array<{ id: FlagColor; label: string }> = [
   { id: 'none', label: 'Clear Flag' },
 ];
 
+// One column template for the header and the rows, so Last and Chg% line up. The grid carries the
+// 11.5px number size so `ch` in the --wl-* widths matches the price and Chg% cells. Until the
+// panel root sets the variables, the fallbacks keep the previous 70px / 56px columns.
+const WL_GRID = 'grid grid-cols-[minmax(0,1fr)_var(--wl-price-w,70px)_var(--wl-chg-w,56px)] items-center gap-1 text-[11.5px]';
+
+// Numeric column widths in `ch` of the 11.5px grid font, from the widest visible formatted value.
+// Clamped so one odd quote cannot take the ticker's room (price 5-12, Chg% 6-8 characters).
+const WL_PRICE_CH = { min: 5, max: 12 };
+const WL_CHG_CH = { min: 6, max: 8 };
+// A row without a quote shows the 44px (w-11) price Skeleton; 6ch + 2px (45.5px in Inter at
+// 11.5px) is the smallest column that holds it without spilling into the Chg% column.
+const WL_SKELETON_PRICE_CH = 6;
+
+const clampCh = (n: number, { min, max }: { min: number; max: number }) => Math.min(max, Math.max(min, n));
+const textCh = (s: string) => Array.from(s).length;
+
+// Same text as the Chg% cell below: the signed percentage, or the broker tag without a change.
+function watchChgText(changePct: number | null | undefined, tag: string) {
+  return changePct != null ? `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%` : tag;
+}
+
 function WatchlistPanelInner({ ctrl }: { ctrl: WatchlistControllerLike }) {
   const [, setTick] = React.useState(0);
   const [filterText, setFilterText] = React.useState('');
@@ -156,8 +177,42 @@ function WatchlistPanelInner({ ctrl }: { ctrl: WatchlistControllerLike }) {
 
   const qLower = filterText.trim().toLowerCase();
 
+  const sectionViews = sections.map((sec) => {
+    const visibleItems = sortItems(sec.items).filter((it) => {
+      if (activeFlagFilter !== 'all' && it.flag !== activeFlagFilter) return false;
+      if (!qLower) return true;
+      const meta = findMeta(it.symbol);
+      return (
+        it.symbol.toLowerCase().includes(qLower) ||
+        meta.name.toLowerCase().includes(qLower) ||
+        meta.tag.toLowerCase().includes(qLower)
+      );
+    });
+    return { sec, visibleItems };
+  });
+
+  // The panel already re-renders on every controller emit (quote streams coalesce to one emit per
+  // 300ms), so the widest lengths are read from the rows being rendered: no extra state or render.
+  // The style object only changes when a clamped character count changes.
+  let priceCh = WL_PRICE_CH.min;
+  let chgCh = WL_CHG_CH.min;
+  for (const { sec, visibleItems } of sectionViews) {
+    if (sec.collapsed) continue;
+    for (const it of visibleItems) {
+      const quote = ctrl.quotes.get(it.symbol.toUpperCase());
+      priceCh = Math.max(priceCh, quote ? textCh(formatWatchPrice(quote.price)) : WL_SKELETON_PRICE_CH);
+      chgCh = Math.max(chgCh, textCh(watchChgText(quote?.changePct, findMeta(it.symbol).tag)));
+    }
+  }
+  priceCh = clampCh(priceCh, WL_PRICE_CH);
+  chgCh = clampCh(chgCh, WL_CHG_CH);
+  const columnVars = React.useMemo(
+    () => ({ '--wl-price-w': `calc(${priceCh}ch + 2px)`, '--wl-chg-w': `calc(${chgCh}ch + 2px)` }) as React.CSSProperties,
+    [priceCh, chgCh],
+  );
+
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden text-[var(--c-text)]">
+    <div className="flex h-full w-full flex-col overflow-hidden text-[var(--c-text)]" style={columnVars}>
       {/* TradingView-style Watchlist Top Controls */}
       <div className="flex items-center gap-1 border-b border-[var(--c-border)] px-2.5 py-2">
         <div className="relative flex-1 min-w-0">
@@ -264,12 +319,12 @@ function WatchlistPanelInner({ ctrl }: { ctrl: WatchlistControllerLike }) {
         </DropdownMenu>
       </div>
 
-      {/* Sortable Columns Header */}
-      <div className="grid grid-cols-[minmax(0,1fr)_70px_56px] items-center gap-1 border-b border-[var(--c-border)] px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--c-muted)] select-none">
+      {/* Sortable Columns Header. px-[13px] = rows box px-1 (4) + row border (1) + row px-2 (8), so header columns sit over row columns. */}
+      <div className={`${WL_GRID} border-b border-[var(--c-border)] px-[13px] py-1 uppercase text-[var(--c-muted)] select-none`}>
         <button
           type="button"
           onClick={() => toggleSort('symbol')}
-          className="inline-flex items-center gap-1 text-left !bg-transparent hover:text-[var(--c-text)]"
+          className="inline-flex items-center gap-1 text-left text-[10.5px] font-semibold tracking-wider !bg-transparent hover:text-[var(--c-text)]"
         >
           <span>Symbol</span>
           {sortBy.startsWith('symbol') && <ArrowUpDown className="size-2.5" />}
@@ -277,7 +332,7 @@ function WatchlistPanelInner({ ctrl }: { ctrl: WatchlistControllerLike }) {
         <button
           type="button"
           onClick={() => toggleSort('price')}
-          className="inline-flex items-center justify-end gap-1 text-right !bg-transparent hover:text-[var(--c-text)]"
+          className="inline-flex items-center justify-end gap-1 text-right text-[10.5px] font-semibold tracking-wider !bg-transparent hover:text-[var(--c-text)]"
         >
           <span>Last</span>
           {sortBy === 'price-desc' && <ArrowUpDown className="size-2.5" />}
@@ -285,7 +340,7 @@ function WatchlistPanelInner({ ctrl }: { ctrl: WatchlistControllerLike }) {
         <button
           type="button"
           onClick={() => toggleSort('chg')}
-          className="inline-flex items-center justify-end gap-1 text-right !bg-transparent hover:text-[var(--c-text)]"
+          className="inline-flex items-center justify-end gap-1 text-right text-[10.5px] font-semibold tracking-wider !bg-transparent hover:text-[var(--c-text)]"
         >
           <span>Chg%</span>
           {sortBy.startsWith('chg') && <ArrowUpDown className="size-2.5" />}
@@ -295,18 +350,7 @@ function WatchlistPanelInner({ ctrl }: { ctrl: WatchlistControllerLike }) {
       {/* Scrollable Sections & Rows */}
       <ScrollArea className="flex-1 min-h-0">
         <div className="py-1">
-          {sections.map((sec) => {
-            const visibleItems = sortItems(sec.items).filter((it) => {
-              if (activeFlagFilter !== 'all' && it.flag !== activeFlagFilter) return false;
-              if (!qLower) return true;
-              const meta = findMeta(it.symbol);
-              return (
-                it.symbol.toLowerCase().includes(qLower) ||
-                meta.name.toLowerCase().includes(qLower) ||
-                meta.tag.toLowerCase().includes(qLower)
-              );
-            });
-
+          {sectionViews.map(({ sec, visibleItems }) => {
             return (
               <div key={sec.id} className="mb-1" data-wl-section={sec.id}>
                 <div className="group flex items-center justify-between gap-1 px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-[var(--c-muted)] hover:text-[var(--c-text)]">
@@ -388,6 +432,16 @@ function WatchlistPanelInner({ ctrl }: { ctrl: WatchlistControllerLike }) {
                         const ticker = it.symbol.split(':').slice(-1)[0] || it.symbol;
                         const isActive = it.symbol.toUpperCase() === ctrl.activeSymbol;
                         const up = quote?.changePct != null ? quote.changePct >= 0 : true;
+                        // The aria-label replaces the name computed from the row content, so it carries the
+                        // values the cells show: ticker, tag, price (when quoted) and Chg% (when known).
+                        const rowLabel = [
+                          ticker,
+                          meta.tag,
+                          quote ? formatWatchPrice(quote.price) : null,
+                          quote?.changePct != null ? watchChgText(quote.changePct, meta.tag) : null,
+                        ]
+                          .filter(Boolean)
+                          .join(', ');
 
                         return (
                           <ContextMenu key={`${sec.id}:${it.symbol}`}>
@@ -404,7 +458,8 @@ function WatchlistPanelInner({ ctrl }: { ctrl: WatchlistControllerLike }) {
                                   }
                                 }}
                                 title={`${it.symbol} — ${meta.name} (Right-click for options)`}
-                                className={`group/row relative grid grid-cols-[minmax(0,1fr)_70px_56px] items-center gap-1 rounded-md border px-2 py-1.5 text-left cursor-pointer transition-colors ${
+                                aria-label={rowLabel}
+                                className={`${WL_GRID} group/row relative rounded-md border px-2 py-1.5 text-left cursor-pointer transition-colors ${
                                   isActive
                                     ? 'is-active border-[#2bb693]/40 bg-[var(--c-accent-soft)]'
                                     : 'border-transparent hover:bg-[var(--c-surface-2)]'
@@ -434,10 +489,16 @@ function WatchlistPanelInner({ ctrl }: { ctrl: WatchlistControllerLike }) {
                                     />
                                   </button>
                                   <SymbolLogoBadge symbol={it.symbol} size={18} />
-                                  <span className="truncate text-[12px] font-semibold text-[var(--foreground)]">{ticker}</span>
-                                  <span className="shrink-0 rounded bg-[var(--c-surface-2)] px-1 py-px text-[9px] font-semibold text-[var(--foreground)]/75">
-                                    {meta.tag}
-                                  </span>
+                                  {/* Wrap box: one 18px line with overflow hidden. The ticker is the first item, so it always
+                                      stays on that line and truncates only when it alone does not fit. The tag never shrinks:
+                                      when it does not fit at full width beside the full ticker it wraps to the clipped second
+                                      line, which starts at 18px (gap-y). The row aria-label keeps the tag. */}
+                                  <div className="flex h-[18px] min-w-0 flex-1 flex-wrap content-start items-center gap-x-1.5 gap-y-[18px] overflow-hidden">
+                                    <span className="min-w-0 truncate whitespace-nowrap text-[12px] font-semibold text-[var(--foreground)]">{ticker}</span>
+                                    <span className="inline-flex shrink-0 whitespace-nowrap rounded bg-[var(--c-surface-2)] px-1 py-px text-[9px] font-semibold text-[var(--foreground)]/75">
+                                      {meta.tag}
+                                    </span>
+                                  </div>
                                 </div>
 
                                 <div className="text-right tabular-nums text-[11.5px] font-semibold">

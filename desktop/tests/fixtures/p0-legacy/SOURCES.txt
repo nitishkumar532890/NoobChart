@@ -1,0 +1,47 @@
+# P0 legacy snapshot: the unfixed code, for preservation comparisons.
+# Task 1.6 of .kiro/specs/p0-history-gaps-replay-sync/tasks.md, taken before any fix task.
+# Repo HEAD at snapshot time: 64b79e98d348cb247321c378799fa93d56d6036b (v.1.1.1.67 working tree).
+# NEVER edit the copies in this folder. desktop/tests/p0-legacy.test.mjs checks every hash below
+# against the copies, so the check keeps passing after later tasks change the live sources.
+#
+# Columns (whitespace separated): kind  snapshot-path  repo-source  git-hash-object  status
+#   copy         snapshot-path is relative to this folder. The hash is `git hash-object <repo-source>`
+#                of the working tree at snapshot time; the copy is byte-identical (no import
+#                rewrites were needed), so `git hash-object <snapshot-path>` gives the same value.
+#   transcribed  the expressions were transcribed by hand into desktop/tests/helpers/p0-legacy.mjs;
+#                snapshot-path is "-" and the trailing lines= field lists the source lines (1-based).
+#   status       clean = equals HEAD; untracked = not in git yet (created by task 1.2).
+#                No listed source differed from HEAD.
+#
+# Layout: desktop/ mirrors the repo so fxcm-feed.mjs resolves ./fxcm/*.mjs to the copies.
+# azure-fxcm/ is flat like the VM install (/opt/noobchart-fxcm) and desktop/tests/helpers/stage-server.mjs:
+# canonical-bars, calendar-history and altare-months sit next to candle-db.mjs and are copies of
+# desktop/fxcm/*.mjs. chart/global-sync.js and desktop/macos/tv-replay.js have no imports.
+# desktop/fxcm/altare-feed.mjs and cloud-feed.mjs are copied for completeness only: they read
+# credentials from the environment at import time, so p0-legacy.mjs refuses to import them.
+
+copy  desktop/fxcm-feed.mjs              desktop/fxcm-feed.mjs              bdeb6de9757138f870245363b7d61be4d1bd5714  clean
+copy  desktop/fxcm/altare-feed.mjs       desktop/fxcm/altare-feed.mjs       075fa11ad50588f103e335be77f8980208304097  clean
+copy  desktop/fxcm/altare-months.mjs     desktop/fxcm/altare-months.mjs     bac1ba94c8edcd1c1439dee552931fec7b862ecd  clean
+copy  desktop/fxcm/calendar-history.mjs  desktop/fxcm/calendar-history.mjs  6d984d3a695e12ca595f2bd403445c5a55850f7b  clean
+copy  desktop/fxcm/canonical-bars.mjs    desktop/fxcm/canonical-bars.mjs    79805b383d8f49afa1def7c897522d49c6b7f9cc  clean
+copy  desktop/fxcm/cloud-feed.mjs        desktop/fxcm/cloud-feed.mjs        a759921ca194722564180dc1bd88e91be4b79382  clean
+copy  desktop/fxcm/history-cache.mjs     desktop/fxcm/history-cache.mjs     9cf282fc79923938a4e344f367074412e874bf5b  clean
+copy  desktop/fxcm/history-reader.mjs    desktop/fxcm/history-reader.mjs    108e360974ec9563ada21403ac12bb46b6df942b  clean
+copy  desktop/fxcm/history-store.mjs     desktop/fxcm/history-store.mjs     81d3c60769d41ff783d91c35badd8ca0f20fc518  clean
+copy  desktop/fxcm/ranges.mjs            desktop/fxcm/ranges.mjs            7c8c61f8b2a7d66113d129f82920839903c79f73  clean
+copy  desktop/fxcm/tick-stream.mjs       desktop/fxcm/tick-stream.mjs       ce2151c8266ca20c1fe7eddae7f589e1901bceb1  clean
+copy  desktop/macos/tv-replay.js         desktop/macos/tv-replay.js         1e9239c7db47778f4dea82c53eacc6b9f902532d  clean
+copy  azure-fxcm/candle-db.mjs           azure-fxcm/candle-db.mjs           2f2d568c8b94634f052978b864fe348daea15b04  clean
+copy  azure-fxcm/canonical-bars.mjs      desktop/fxcm/canonical-bars.mjs    79805b383d8f49afa1def7c897522d49c6b7f9cc  clean
+copy  azure-fxcm/calendar-history.mjs    desktop/fxcm/calendar-history.mjs  6d984d3a695e12ca595f2bd403445c5a55850f7b  clean
+copy  azure-fxcm/altare-months.mjs       desktop/fxcm/altare-months.mjs     bac1ba94c8edcd1c1439dee552931fec7b862ecd  clean
+copy  vela-patches/apply-pairs.mjs       vela-patches/apply-pairs.mjs       170b3790d7ced7ce504b944ccc5c3f242ae68e45  untracked
+copy  vela-patches/replay.mjs            vela-patches/replay.mjs            b7404d11d31dcdbe538afc38de3de3c6d2291b07  untracked
+copy  vela-patches/series-guard.mjs      vela-patches/series-guard.mjs      9a77cd462aec2ae4cb18efffa097419bd7b80954  untracked
+copy  vela-patches/sync-source.mjs       vela-patches/sync-source.mjs       45c8405d1f7e5e6c0a9558c254ca0914810358b5  untracked
+copy  chart/global-sync.js               chart/global-sync.js               4125f72f1cac358328ccc1b7f5b4659186e96f09  clean
+
+transcribed  -  src/components/TerminalQuickBar.tsx  409b3cda3feb3e4966892a5d6f4ab0a6fc800e7b  clean  lines=132,137,139,145-149
+transcribed  -  src/components/WatchlistPanel.tsx    6ab800c89f7780b41008625ec6e0c69a6f639dbf  clean  lines=155,388,390,439,444,449-459
+transcribed  -  chart/watchlist.js                   dac11cfa5ee5006cda03c7f11c375c8e038753a9  clean  lines=284-290

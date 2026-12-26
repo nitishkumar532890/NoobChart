@@ -481,6 +481,11 @@ export class ReplayController {
             { force: true }
           );
         }),
+        // Forward loading stalled: Vela already paused playback; only refresh the bar so it
+        // shows the paused state. The in-chart notice (chart-runtime) is the only message.
+        ch.on('replay:forward-stalled', () => {
+          this.syncUi();
+        }),
         ch.on('load:start', () => {
           if (ws.active?.chart === ch) captureReplayAnchor();
         }),

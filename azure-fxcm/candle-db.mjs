@@ -7,6 +7,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
   canonicalizeBars,
+  classifyBarGap,
   fxcmBucketTime,
   isContiguousBar,
   isEquitySymbol,
@@ -168,6 +169,244 @@ export function bgRefreshAllowed({
   if (!(Number(queued) < maxQueued)) return false;
   const since = Number(now) - (Number(lastAt) || 0);
   return !(Number(lastAt) > 0 && since >= 0 && since < minIntervalMs);
+}
+
+// True when a gap of class `cls` breaks a run at cut level `cut`: 'hole' breaks only at holes,
+// 'suspect' (the default, used for historical reads) at suspect gaps and holes.
+function breaksAtCut(cls, cut) {
+  if (cut === 'hole') return cls === 'hole';
+  return cls === 'suspect' || cls === 'hole';
+}
+
+// Newest connected run of `rowsDesc` (rows sorted newest first, as readToStmt returns them).
+// Returns {run, gap}: `run` ascending, `gap` the first break walking back, or null.
+//   - When `to > 0`, the cursor connection comes first: the newest row must connect to `to + 1`
+//     (the oldest bar the client holds, or the requested time). A break there gives run = [] and
+//     gap = {prevTime: rowsDesc[0].time, nextTime: to + 1, cls}.
+//   - Otherwise the run walks back while rowsDesc[i + 1] connects to rowsDesc[i]; a break gives
+//     gap = {prevTime: rowsDesc[i + 1].time, nextTime: rowsDesc[i].time, cls}.
+// A gap breaks the run when classifyBarGap reaches the cut level and verdictOf(prevTime, nextTime)
+// is not 'closure' (a suspect range FXCM confirmed empty). A pair whose verdict is 'seam' (an open
+// seam below a full-page fill, FXCM may hold more bars there) always breaks the run, whatever its
+// class, and is reported as gap.cls === 'seam'. The cursor check looks the seam up by the exact
+// pair (rowsDesc[0].time, to + 1).
+export function connectedRunDesc(rowsDesc, { to = 0, tf, symbol = '', cut = 'suspect', verdictOf = () => null } = {}) {
+  const rows = Array.isArray(rowsDesc) ? rowsDesc : [];
+  if (!rows.length) return { run: [], gap: null };
+  const verdict = typeof verdictOf === 'function' ? verdictOf : () => null;
+  const tfStr = String(tf ?? '');
+  const breakOf = (prevTime, nextTime) => {
+    const v = verdict(prevTime, nextTime);
+    if (v === 'seam') return { prevTime, nextTime, cls: 'seam' };
+    const cls = classifyBarGap(prevTime, nextTime, tfStr, symbol);
+    if (!breaksAtCut(cls, cut) || v === 'closure') return null;
+    return { prevTime, nextTime, cls };
+  };
+  const cursor = Number(to);
+  if (cursor > 0) {
+    const gap = breakOf(rows[0].time, cursor + 1);
+    if (gap) return { run: [], gap };
+  }
+  let i = 0;
+  let gap = null;
+  for (; i + 1 < rows.length; i++) {
+    gap = breakOf(rows[i + 1].time, rows[i].time);
+    if (gap) break;
+  }
+  return { run: rows.slice(0, i + 1).reverse(), gap };
+}
+
+// Pure serve plan for a historical read (to > 0), first matching row wins:
+//   gap.cls === 'seam', ready, fills < 2 -> {plan: 'fill', cursor: gap.nextTime - 1}  (open seam)
+//   gap.cls === 'seam'                  -> {plan: 'answer', pending: true}  (run up to the seam,
+//                                          no gap fields)
+//   runCount >= min(need, 250)          -> {plan: 'db'}
+//   gap and verdict === 'nodata'        -> {plan: 'answer', noData: true}  (answer with the gap fields)
+//   not ready, or fills >= 2            -> {plan: 'answer', pending: Boolean(gap)}
+//   otherwise                           -> {plan: 'fill', cursor}  (gap ? gap.nextTime - 1 : to)
+// `runCount` is the connected run length (connectedRunDesc), `gap` its first break, `verdict` the
+// cached verdict for that gap, `ready` the ingestor state and `fills` the FXCM fills already made
+// for this request. `to` is the request cursor, used as the fill cursor when there is no gap.
+export function historicalServePlan({ runCount = 0, need = 0, gap = null, verdict = null, ready = false, fills = 0, to = 0 } = {}) {
+  const count = Number(runCount) || 0;
+  const want = Number(need) || 0;
+  // An open seam comes before 'db': a long run above a partly filled hole must not be served as
+  // complete while FXCM may still hold the seam's bars.
+  if (gap && gap.cls === 'seam') {
+    if (ready && (Number(fills) || 0) < 2) return { plan: 'fill', cursor: gap.nextTime - 1 };
+    return { plan: 'answer', pending: true };
+  }
+  if (count >= Math.min(want, 250)) return { plan: 'db' };
+  if (gap && verdict === 'nodata') return { plan: 'answer', noData: true };
+  if (!ready || (Number(fills) || 0) >= 2) return { plan: 'answer', pending: Boolean(gap) };
+  return { plan: 'fill', cursor: gap ? gap.nextTime - 1 : Number(to) || 0 };
+}
+
+// Memory-only LRU of gap verdicts keyed by symbol|tf|prevTime|nextTime: 'closure' (a suspect range
+// FXCM confirmed empty), 'nodata' (a hole FXCM confirmed empty) or 'seam' (an open seam below a
+// full-page fill, not yet filled). A pair holds one verdict; a later set replaces it. At most `max`
+// entries of all kinds; an entry expires `ttlMs` after it was set. Lost on restart.
+export function createGapVerdicts({ max = 2048, ttlMs = 6 * 3_600_000, now = Date.now } = {}) {
+  const cap = Math.max(1, Math.trunc(Number(max)) || 2048);
+  const ttl = Number(ttlMs) > 0 ? Number(ttlMs) : 6 * 3_600_000;
+  const clock = typeof now === 'function' ? now : Date.now;
+  const map = new Map(); // key -> {verdict, until}
+  const keyOf = (symbol, tf, prevTime, nextTime) => `${symbol}|${tf}|${Math.trunc(Number(prevTime))}|${Math.trunc(Number(nextTime))}`;
+
+  function get(symbol, tf, prevTime, nextTime) {
+    const k = keyOf(symbol, tf, prevTime, nextTime);
+    const e = map.get(k);
+    if (!e) return null;
+    if (clock() >= e.until) {
+      map.delete(k);
+      return null;
+    }
+    map.delete(k);
+    map.set(k, e);
+    return e.verdict;
+  }
+
+  function set(symbol, tf, prevTime, nextTime, verdict) {
+    if (verdict !== 'closure' && verdict !== 'nodata' && verdict !== 'seam') return false;
+    const k = keyOf(symbol, tf, prevTime, nextTime);
+    map.delete(k);
+    map.set(k, { verdict, until: clock() + ttl });
+    while (map.size > cap) map.delete(map.keys().next().value);
+    return true;
+  }
+
+  function del(symbol, tf, prevTime, nextTime) {
+    return map.delete(keyOf(symbol, tf, prevTime, nextTime));
+  }
+
+  return {
+    get,
+    set,
+    delete: del,
+    get size() { return map.size; },
+    clear() { map.clear(); },
+  };
+}
+
+// Historical serve loop (design section 3), for reads with `to > 0`. It lives here instead of in
+// server.mjs loadBars so tests can run it against a staged store; loadBars calls it with the real
+// fetchRawResult.
+//   deps.db              a createCandleDB store (getConnectedBars, putBars)
+//   deps.verdicts        a createGapVerdicts cache, or null (no verdicts kept)
+//   deps.fetchRawResult  (ticker, tf, to, maxBars) -> Promise<{rows, complete}>; `complete` is true
+//                        only when the ingestor finished the request
+//   deps.ready           boolean, or a function read before every fill (the ingestor state)
+//   deps.refPrice        optional number or function, passed to putBars as today
+//   req                  {symbol, tf, to, need}; `need` is the rows the request needs
+// Loop: read the connected run (cut 'suspect', verdicts applied) and ask historicalServePlan.
+//   'db'      serve the run.
+//   'fill'    ask FXCM at the gap cursor (the open-seam cursor for a seam, or before the run when
+//             there is no gap) for min(1200, max(300, need - run.length)) bars, store them with
+//             putBars (touchMeta: false) and re-read. A fill consumes the seam it started from.
+//             When the call completed:
+//               - a full page (rows.length === requested) whose oldest row is newer than the next
+//                 older stored row records a 'seam' verdict for that pair, whatever its gap class,
+//                 and no closure or nodata;
+//               - otherwise (short page, the fill reached the stored row, or no older stored row),
+//                 a suspect gap or hole left right below the filled rows (the same pair when the
+//                 fill returned nothing inside it) gets 'closure' (the run continues through it)
+//                 or 'nodata'; and a full page that went past that side and stopped on a row the
+//                 store did not hold (inside another range the store lacks) also records a 'seam'
+//                 for (next older stored row, its oldest row).
+//             A call that did not complete ends the loop with pending: true and no verdict, and
+//             keeps any open seam. At most 2 fills per request.
+//   'answer'  serve the run; with a 'nodata' hole, meta = {noData, gapBefore, gapFrom}; with an
+//             unverified gap or a seam still open after 2 fills, meta = {pending: true}.
+// Returns {bars, meta}; `bars` ascending, `meta` holds only keys that are set (empty for connected
+// reads), so the response keeps {phase, count, bars} plus the optional gap fields.
+export async function serveHistorical({ db, verdicts = null, fetchRawResult, ready = false, refPrice = 0 } = {}, { symbol, tf, to, need = 300 } = {}) {
+  const tfStr = String(tf ?? '');
+  const cursor = Math.trunc(Number(to) || 0);
+  const want = Math.max(1, Math.min(5000, Math.trunc(Number(need) || 300)));
+  const isReady = () => Boolean(typeof ready === 'function' ? ready() : ready);
+  const refOf = () => {
+    const v = Number(typeof refPrice === 'function' ? refPrice() : refPrice);
+    return v > 0 ? v : 0;
+  };
+  const verdictOf = verdicts
+    ? (prevTime, nextTime) => verdicts.get(symbol, tfStr, prevTime, nextTime)
+    : () => null;
+  const read = () => db.getConnectedBars(symbol, tfStr, cursor, want, { cut: 'suspect', verdictOf });
+  const sameGap = (a, b) => Boolean(a && b && a.prevTime === b.prevTime && a.nextTime === b.nextTime);
+
+  let { bars, gap } = read();
+  let fills = 0;
+  for (;;) {
+    const verdict = gap ? verdictOf(gap.prevTime, gap.nextTime) : null;
+    const plan = historicalServePlan({ runCount: bars.length, need: want, gap, verdict, ready: isReady(), fills, to: cursor });
+    if (plan.plan === 'db') return { bars, meta: {} };
+    if (plan.plan === 'answer') {
+      if (plan.noData && gap) return { bars, meta: { noData: bars.length === 0, gapBefore: gap.nextTime, gapFrom: gap.prevTime } };
+      return { bars, meta: plan.pending ? { pending: true } : {} };
+    }
+    // 'fill': without a gap the run is short because the store holds too few rows, so ask for the
+    // bars before the run (the request cursor when the run is empty).
+    const at = gap ? plan.cursor : (bars.length ? bars[0].time - 1 : cursor);
+    const maxBars = Math.min(1200, Math.max(300, want - bars.length));
+    fills += 1;
+    let res = null;
+    try {
+      res = await fetchRawResult(symbol, tfStr, at, maxBars);
+    } catch {
+      res = null;
+    }
+    const rows = Array.isArray(res?.rows) ? res.rows : [];
+    const ref = refOf();
+    // `oldest` is the oldest filled row as stored (putBars canonicalizes the same way); whether the
+    // store held it before the fill decides the reach-past seam below.
+    const filled = verdicts && rows.length ? canonicalizeBars(rows, tfStr, symbol, { refPrice: ref, stripStaleFlatTail: false }) : [];
+    const oldest = filled.length ? filled[0].time : null;
+    const oldestWasStored = oldest != null && db.getBars(symbol, tfStr, oldest, 1).at(-1)?.time === oldest;
+    if (rows.length) db.putBars(symbol, tfStr, rows, { refPrice: ref, touchMeta: false });
+    const before = gap;
+    // An incomplete fill keeps any open seam and records no verdict.
+    if (res?.complete !== true) {
+      ({ bars, gap } = read());
+      return { bars, meta: { pending: true } };
+    }
+    if (verdicts) {
+      // Open-seam rule. `prev` is the next older stored row below `oldest` after the store.
+      const prev = oldest != null ? db.getBars(symbol, tfStr, oldest - 1, 1).at(-1) ?? null : null;
+      // The stored row the fill had to reach: the older side of the gap it filled, else `prev`.
+      const reachTo = before ? before.prevTime : prev?.time;
+      const fullPage = rows.length >= maxBars;
+      // The fill consumes the seam it started from, whatever the outcome below.
+      if (before?.cls === 'seam') verdicts.delete?.(symbol, tfStr, before.prevTime, before.nextTime);
+      if (fullPage && prev && oldest > prev.time && oldest > reachTo) {
+        // A full page stops short of the older stored row: FXCM may hold more bars before
+        // `oldest`, so the pair (prev, oldest) is an open seam whatever its gap class. No closure
+        // or nodata for it; the loop fills it next while the fill budget allows.
+        verdicts.set(symbol, tfStr, prev.time, oldest, 'seam');
+      } else {
+        // A short fill (FXCM has nothing older), a fill that reached the stored row, or no older
+        // stored row: the seam it started from is closed. A suspect gap or hole left right below
+        // the filled rows (the same pair when the fill returned nothing inside it) is a range FXCM
+        // confirmed empty.
+        // Reach-past seam: a full page that went past the older side of its gap and stopped on a
+        // row the store did not hold lies inside another range the store lacks, so FXCM may hold
+        // more bars between `prev` and `oldest`. That pair is an open seam whatever its class
+        // (recorded first, so the read below never rates it as a closure); the gap the fill
+        // covered still gets its closure or nodata. A page that ends on a row the store already
+        // held leaves the pair below it as it was, so a walk where FXCM lacks the bars still ends.
+        if (fullPage && prev && oldest > prev.time && !oldestWasStored) {
+          verdicts.set(symbol, tfStr, prev.time, oldest, 'seam');
+        }
+        ({ bars, gap } = read());
+        const below = gap && (sameGap(before, gap) || (oldest != null && gap.nextTime === oldest));
+        if (below && (gap.cls === 'hole' || gap.cls === 'suspect')) {
+          verdicts.set(symbol, tfStr, gap.prevTime, gap.nextTime, gap.cls === 'hole' ? 'nodata' : 'closure');
+        }
+      }
+    }
+    // A closure lets the run continue through the gap; a nodata verdict and an open seam are
+    // handled by the plan on the next turn.
+    ({ bars, gap } = read());
+  }
 }
 
 export function createCandleDB(dbPath = '/var/lib/noobchart-fxcm/candles.db') {
@@ -385,6 +624,15 @@ export function createCandleDB(dbPath = '/var/lib/noobchart-fxcm/candles.db') {
     return served.slice(-cap);
   }
 
+  // getBars (unchanged, forming-bar merge and reanchorProvisional included) followed by
+  // connectedRunDesc. Returns {bars, gap}: `bars` the newest connected run (ascending), `gap` its
+  // first break or null. Server historical reads use cut 'suspect', live reads cut 'hole'.
+  function getConnectedBars(symbol, tf, to = 0, limit = 300, { cut = 'suspect', verdictOf } = {}) {
+    const rows = getBars(symbol, tf, to, limit);
+    const { run, gap } = connectedRunDesc(rows.slice().reverse(), { to, tf, symbol, cut, verdictOf });
+    return { bars: run, gap };
+  }
+
   // True when the series has a tick-maintained forming bar for the current period (the FXCM bucket
   // of `now` on 1m–4H, the current trading day, week or month on D/W/M) and the symbol ticked
   // within 30 s. Live ticks then keep the series current even when PriceHistoryAPI has not
@@ -415,5 +663,5 @@ export function createCandleDB(dbPath = '/var/lib/noobchart-fxcm/candles.db') {
     try { db.close(); } catch {}
   }
 
-  return { putBars, getBars, getUpdatedAt, onTick, isFormingCurrent, stats, close };
+  return { putBars, getBars, getConnectedBars, getUpdatedAt, onTick, isFormingCurrent, stats, close };
 }

@@ -1,6 +1,8 @@
 import dns from 'node:dns';
 dns.setDefaultResultOrder?.('ipv4first');
 import {createFeed} from './fxcm-feed.mjs';
+import {createGapScan,createDiagHandler} from './fxcm/gap-scan.mjs';
+import {TF_MINUTES} from './fxcm/canonical-bars.mjs';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -337,6 +339,21 @@ async function browserLogin(req,res,route) {
 }
 
 const fxcm=createFeed(Boolean(appSecret)&&process.env.NC_FXCM_DEMO==='1');
+// GET /fxcm-diag (design section 9): a bounded loopback gap scan over the engine's in-memory
+// feed. It returns summaries only and never reads the key file. Created on first use.
+const FXCM_TICKER_RE=/^[A-Z0-9._-]{1,48}$/;
+let fxcmDiag=null;
+function fxcmDiagHandler(){
+  if(!fxcmDiag){
+    const scan=createGapScan({
+      query:p=>fxcm.query(p),
+      page:(p,timeout)=>fxcm.rawPage(p,timeout),
+      quote:sym=>fxcm.quoteBid(sym),
+    });
+    fxcmDiag=createDiagHandler({scan,tfMinutes:TF_MINUTES,tickerRe:FXCM_TICKER_RE});
+  }
+  return fxcmDiag;
+}
 const server = http.createServer(async (req, res) => {
   const origin = req.headers.origin || '';
   const route=req.url.split('?')[0];
@@ -369,6 +386,16 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && url.pathname === '/fxcm-status') {
       return sendJson(res,200,{ok:true,version:APP_VERSION,tier:DEVICE_TIER,...(fxcm.status?.()||{})},origin);
+    }
+    if (url.pathname === '/fxcm-diag') {
+      // Web pages never reach it: any Origin header or a cross-site fetch is refused, GET only,
+      // and the answer carries no CORS headers. The handler repeats these checks.
+      const site=String(req.headers['sec-fetch-site']??'none').toLowerCase();
+      if(req.method!=='GET')return sendJson(res,405,{ok:false,error:'method not allowed'},'');
+      if(Object.hasOwn(req.headers,'origin')||site!=='none')return sendJson(res,403,{ok:false,error:'origin rejected'},'');
+      if(!fxcm.ready?.())return sendJson(res,503,{ok:false,error:'FXCM feed unavailable'},'');
+      const r=fxcmDiagHandler().handle({method:req.method,headers:req.headers,url:req.url});
+      return sendJson(res,r.status,r.body,'');
     }
     if (req.method === 'GET' && url.pathname === '/health') {
       sendJson(res, 200, {
@@ -518,6 +545,7 @@ setInterval(async () => {
 
 const shutdown = () => {
   clearHandoff();
+  fxcmDiag?.close();
   fxcm.close();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 300);

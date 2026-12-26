@@ -20,7 +20,7 @@ describe('fxcm-provider pure helpers', () => {
   });
 
   test('window.__ncFxcmPure is frozen, read-only and survives a second script load', async () => {
-    assert.deepEqual(Object.keys(pure).sort(), ['chooseLiveOpen', 'mergeHealedSeries', 'patchClosedBars', 'reconcileLiveBar', 'startLiveBar']);
+    assert.deepEqual(Object.keys(pure).sort(), ['chooseLiveOpen', 'classifyBarGap', 'fxcmPeriodEnd', 'mergeHealedSeries', 'missingTradingUnits', 'patchClosedBars', 'reconcileLiveBar', 'startLiveBar']);
     assert.ok(Object.values(pure).every(fn => typeof fn === 'function'));
     assert.ok(Object.isFrozen(pure));
     const desc = Object.getOwnPropertyDescriptor(h.window, '__ncFxcmPure');

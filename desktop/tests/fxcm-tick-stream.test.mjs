@@ -845,11 +845,35 @@ describe('Property 11: Local tick snapshots match the server', () => {
   // `cases === NUM_RUNS` check) and reports the counterexample reached so far.
   const P11_TIME_LIMIT_MS = 30_000;
 
+  // A pinned case for the two rarest branches of the stream-only run. Random cases reach the
+  // ring-limit null (180 or more matching ticks of a ticker after `since`, nullRing) in about
+  // 96% of 200-run seeds and a tick exactly on the 60 s cutoff (edgeHit) in nearly all, so the
+  // coverage check failed now and then. fast-check runs `examples` first and counts them in
+  // numRuns, so 199 random cases still run and every assertion is unchanged.
+  // One hot ticker (XAU/USD) takes 260 accepted ticks 5 ms apart on the connection (seq 1..260):
+  //   - since connectSeq - 1 = 0, now fresh: 260 matching ticks, so the buffer answers null (nullRing);
+  //   - since 160, now = tick 210's time + 60 s: answered with 50 ticks and tick 210 on the cutoff (edgeHit).
+  const P11_KNOWN_FIRST = { mode: 'known', entries: [{ kind: 'known', idx: 0, letters: 'upper', left: '', right: '' }] };
+  const P11_PINNED_RING_CASE = {
+    nSymbols: 1,
+    rotate: 0,
+    hotPct: 95,
+    pace: 10,
+    pausePermille: 0,
+    pre: [],
+    post: Array.from({ length: 260 }, () => [0, 0, 500, 999, 1, 5, 0]),
+    queries: [
+      { at: 260, wanted: P11_KNOWN_FIRST, since: { kind: 'connect', k: 0, asNumber: true }, now: { kind: 'fresh', k: 0, d: 0, off: 0 } },
+      { at: 260, wanted: P11_KNOWN_FIRST, since: { kind: 'between', k: 160, asNumber: true }, now: { kind: 'edge', k: 50, d: 0, off: 0 } },
+    ],
+    seeds: [],
+  };
+
   test('stream ticks only: snapshots equal the server ticks op', () => {
     const stats = newStats();
     fc.assert(
       fc.property(p11CaseArb(false), (c) => runP11Case(c, stats)),
-      { numRuns: NUM_RUNS, skipAllAfterTimeLimit: P11_TIME_LIMIT_MS },
+      { numRuns: NUM_RUNS, skipAllAfterTimeLimit: P11_TIME_LIMIT_MS, examples: [[P11_PINNED_RING_CASE]] },
     );
     assert.equal(stats.cases, NUM_RUNS);
     assert.ok(stats.maxForwarded >= 400, `long streams generated: ${JSON.stringify(stats)}`);

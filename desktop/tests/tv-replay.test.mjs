@@ -320,8 +320,11 @@ test('Atomic exit-replay skips stale intermediate swap, replaces partial bars cl
   assert.ok(log.findIndex(x => x?.ev === 'replay:end') > log.findIndex(x => x?.ev === 'setBarSeries'));
 
   // 2. Mid-bar partial exit (forwardExhausted === true): real queue[0] replaces synthetic partial bar (zero duplicate timestamp)!
-  const t0 = Date.UTC(2026, 11, 22, 9, 0, 0);
-  const t1 = t0 + 3600_000;
+  // The tape reaches the live edge (its last bar is at or after Date.now() - 1 h on 15m), so the
+  // exit restores the tape without a tail fetch (task 14.2: a tape short of the live edge reloads
+  // the live tail whatever replayForwardExhausted says).
+  const t1 = Math.floor(Date.now() / 3600_000) * 3600_000;
+  const t0 = t1 - 3600_000;
   const partialBar = { time: t1, open: 3600, high: 3602, low: 3599, close: 3601, volume: 0 };
   const realFullBar = { time: t1, open: 3600, high: 3615, low: 3595, close: 3612, volume: 5 };
   log.length = 0;

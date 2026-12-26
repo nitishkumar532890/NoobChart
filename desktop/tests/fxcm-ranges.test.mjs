@@ -25,6 +25,41 @@ test('bounded archive expires, isolates periods and skips forming bars',()=>{
  t+=21;
  assert.deepEqual(c.read('x|1',5,1),[]);
 });
+test('put splits a page at a trading hole; read and readForward never join the eras',()=>{
+ const q=(iso,n)=>Array.from({length:n},(_,i)=>({time:Date.parse(iso)+i*900000}));
+ const old=q('2024-10-01T00:00:00Z',192),recent=q('2026-10-19T00:00:00Z',8);
+ const last=recent.at(-1).time,c=historyRanges();
+ c.put('XAUUSD|15',[...old,...recent],last+899999);
+ assert.deepEqual(c.read('XAUUSD|15',last,5000),recent);
+ assert.deepEqual(c.read('XAUUSD|15',recent[0].time-1,300),[],'cursor inside the hole');
+ assert.deepEqual(c.read('XAUUSD|15',old.at(-1).time,5000),old);
+ assert.deepEqual(c.readForward('XAUUSD|15',old[0].time,last,5000),old);
+ // A newest era that does not connect to its end claims coverage only to its last bar.
+ const d=historyRanges();
+ d.put('XAUUSD|15',old,Date.parse('2026-10-18T23:59:59.999Z'));
+ assert.deepEqual(d.read('XAUUSD|15',Date.parse('2026-10-18T23:59:59.999Z'),300),[]);
+ assert.deepEqual(d.read('XAUUSD|15',old.at(-1).time,5000),old);
+ // A suspect gap (Fri 2024-10-04 -> Thu 2024-10-10, 3 missing trading days) stays one page.
+ const a=q('2024-10-04T00:00:00Z',4),b=q('2024-10-10T00:00:00Z',4),e=historyRanges();
+ e.put('XAUUSD|15',[...a,...b],b.at(-1).time);
+ assert.deepEqual(e.read('XAUUSD|15',b.at(-1).time,100),[...a,...b]);
+});
+test('readForward never hops across a hole made of two suspect gaps in different pages',()=>{
+ // Shrunk P3.3 counterexample (fast-check seed 599486833). Page 1 ends at Wed 2001-01-03 22:05
+ // but claims coverage to Thu 2001-01-04 23:35 (connected). Page 2 holds Thu 2001-01-04
+ // 05:30..23:35, then Thu 2001-01-18 22:05 after 9 missing trading days (suspect, one page).
+ // 2001-01-03 22:05 -> 2001-01-18 22:05 misses 10 trading days: a hole.
+ const M=300000,run=(a,b)=>{const o=[];for(let t=Date.parse(a);t<=Date.parse(b);t+=M)o.push({time:t,open:1,high:1,low:1,close:1,volume:1});return o};
+ const now=Date.parse('2001-01-19T08:02:30Z'),c=historyRanges({now:()=>now});
+ c.put('EURUSD|5',[...run('2001-01-04T05:30Z','2001-01-04T23:35Z'),...run('2001-01-18T22:05Z','2001-01-18T22:10Z')],0,now);
+ c.put('EURUSD|5',[...run('2001-01-02T03:35Z','2001-01-02T10:40Z'),...run('2001-01-03T22:05Z','2001-01-03T22:05Z')],Date.parse('2001-01-04T23:35Z'),now);
+ const got=c.readForward('EURUSD|5',Date.parse('2001-01-02T10:40Z')+1,Date.parse('2001-01-18T22:05Z'),5);
+ assert.deepEqual(got.map(b=>new Date(b.time).toISOString()),['2001-01-03T22:05:00.000Z']);
+ // A cursor inside page 2 still reads through its suspect gap, as before.
+ assert.deepEqual(c.readForward('EURUSD|5',Date.parse('2001-01-04T23:35Z'),Date.parse('2001-01-18T22:05Z'),5).map(b=>new Date(b.time).toISOString()),['2001-01-04T23:35:00.000Z','2001-01-18T22:05:00.000Z']);
+ // read from the newest bar walks back through page 2 only.
+ assert.equal(c.read('EURUSD|5',Date.parse('2001-01-18T22:05Z'),5).at(-1).time,Date.parse('2001-01-18T22:05Z'));
+});
 
 import {historyReader} from '../fxcm/history-reader.mjs';
 import {recentCharts} from '../fxcm-feed.mjs';

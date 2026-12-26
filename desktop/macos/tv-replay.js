@@ -68,7 +68,8 @@
   // - Higher TF -> Lower TF: reveals every lower bar closing <= anchorEnd.
   // - Lower TF -> Higher TF mid-bar: builds an exact developing bar from revealed sourceBars
   //   (zero future peek) and keeps the real bar at queue[0] so the next Step completes it.
-  function computeTvReplayCut(tape, anchorEnd, tfMs, sourceBars = null, sourceTfMs = 60_000) {
+  // `barEnd(bar)` (optional) returns the bar's period end; without it the end is time + tfMs.
+  function computeTvReplayCut(tape, anchorEnd, tfMs, sourceBars = null, sourceTfMs = 60_000, barEnd = null) {
     if (!Array.isArray(tape) || !tape.length || !Number.isFinite(anchorEnd)) {
       return null;
     }
@@ -78,8 +79,13 @@
       const b = tape[i];
       if (!b || !Number.isFinite(b.time)) continue;
       if (b.time >= anchorEnd) break;
-      const barEnd = i + 1 < tape.length ? Math.min(tape[i + 1].time, b.time + tfMs) : b.time + tfMs;
-      if (barEnd <= anchorEnd) {
+      let periodEnd = b.time + tfMs;
+      if (typeof barEnd === 'function') {
+        const e = barEnd(b);
+        if (Number.isFinite(e) && e > b.time) periodEnd = e;
+      }
+      const closeAt = i + 1 < tape.length ? Math.min(tape[i + 1].time, periodEnd) : periodEnd;
+      if (closeAt <= anchorEnd) {
         lastClosedIdx = i;
       } else {
         coveringIdx = i;
@@ -145,6 +151,81 @@
       }
     }
     return [...map.values()].sort((a, b) => a.time - b.time);
+  }
+
+  // Vela BarStore key `provider|ticker|timeframe[|session]` (the same rule as refreshStoreAfterExit).
+  function seriesKeyOf(market) {
+    const sym = String(market?.symbol || '');
+    const tf = String(market?.timeframe || '60');
+    const sess = String(market?.session || '');
+    const colonIdx = sym.indexOf(':');
+    const prov = colonIdx >= 0 ? sym.slice(0, colonIdx).toLowerCase() : '';
+    const ticker = colonIdx >= 0 ? sym.slice(colonIdx + 1) : sym;
+    const suffix = sess && sess !== 'regular' ? `|${sess}` : '';
+    return `${prov}|${ticker}|${tf}${suffix}`;
+  }
+
+  // Series hooks installed by the FXCM provider (__ncSeriesBarEnd, __ncSeriesGap). They answer
+  // `undefined` for keys they do not manage; a missing or throwing hook also gives `undefined`.
+  function callSeriesHook(name, ...args) {
+    let fn = typeof globalThis !== 'undefined' ? globalThis[name] : undefined;
+    if (typeof fn !== 'function' && typeof window !== 'undefined') fn = window[name];
+    if (typeof fn !== 'function') return undefined;
+    try {
+      return fn(...args);
+    } catch {
+      return undefined;
+    }
+  }
+
+  const ctrlMarket = (ctrl) => ctrl?.config?.market || null;
+  const ctrlTfMs = (ctrl) => Math.max(1000, ctrl?.barIntervalMs?.() || tfToMs(ctrlMarket(ctrl)?.timeframe));
+
+  // Period end of `bar` on the controller's series: the provider's answer (FXCM grid: calendar
+  // months on M, New York sessions on D/W, 17:00 grid on 2H/4H), else today's time + tfMs.
+  function barEndOf(ctrl, bar, tfMs = ctrlTfMs(ctrl)) {
+    const t = bar?.time;
+    if (!Number.isFinite(t)) return NaN;
+    const e = callSeriesHook('__ncSeriesBarEnd', seriesKeyOf(ctrlMarket(ctrl)), t);
+    return Number.isFinite(e) && e > t ? e : t + tfMs;
+  }
+
+  // Join the Replay window's past and future pages only where they connect: future bars newer than
+  // the newest past bar are kept up to the first `hole` answer of __ncSeriesGap. When the hook does
+  // not answer (non-FXCM keys, web build) the pages are joined as before.
+  function joinConnectedWindow(key, past, future) {
+    const pastSorted = mergeBarsSorted(past);
+    if (!pastSorted.length || !Array.isArray(future) || !future.length) return mergeBarsSorted(pastSorted, future);
+    const pastEnd = pastSorted[pastSorted.length - 1].time;
+    const newer = mergeBarsSorted(future.filter((b) => b && b.time > pastEnd));
+    let keep = 0;
+    for (let prev = pastEnd; keep < newer.length; keep++) {
+      if (callSeriesHook('__ncSeriesGap', key, prev, newer[keep].time) === 'hole') break;
+      prev = newer[keep].time;
+    }
+    if (keep === newer.length) return mergeBarsSorted(pastSorted, future);
+    return mergeBarsSorted(pastSorted, future.filter((b) => b && b.time <= pastEnd), newer.slice(0, keep));
+  }
+
+  // Exit tail rule (task 14.2, Requirements 1.15, 2.9, 2.17). FXCM series (`fxcm|` keys, or any key
+  // __ncSeriesGap answers with a gap class) reload the live tail on exit when the tape stops short
+  // of the live edge, whatever replayForwardExhausted says. Every other key keeps the pre-fix rule
+  // (reload only while forward loading is open), as the Vela endReplay patch does (3.8).
+  function exitReloadsShortTape(ctrl) {
+    const key = seriesKeyOf(ctrlMarket(ctrl));
+    if (key.startsWith('fxcm|')) return true;
+    const cls = callSeriesHook('__ncSeriesGap', key, 1578268800000, 1578268800001);
+    return cls === 'connected' || cls === 'suspect' || cls === 'hole';
+  }
+
+  // The tape reaches the live edge when its last bar is at or after Date.now() − max(4 bars, 240 s),
+  // or, with the market closed, when the provider says nothing newer exists: the forward code
+  // recorded a live-edge end, or __ncSeriesForwardEnd(key, lastTime) answers {reason: 'live-edge'}.
+  function tapeAtLiveEdge(ctrl, lastTime) {
+    if (!Number.isFinite(lastTime)) return false;
+    if (lastTime >= Date.now() - Math.max(4 * ctrlTfMs(ctrl), 24e4)) return true;
+    if (ctrl?._ncFwdEnd === 'live-edge') return true;
+    return callSeriesHook('__ncSeriesForwardEnd', seriesKeyOf(ctrlMarket(ctrl)), lastTime)?.reason === 'live-edge';
   }
 
   function installTvReplayOnChart(chart) {
@@ -360,7 +441,7 @@
       st.sourceTfMs = tfMs;
       st.sourceSymbol = String(chart.market?.symbol || '');
       if (st.anchorEnd == null || !st.partial) {
-        st.anchorEnd = tail[tail.length - 1].time + tfMs;
+        st.anchorEnd = barEndOf(o, tail[tail.length - 1], tfMs);
       }
     };
 
@@ -395,9 +476,15 @@
           // BEFORE Vela clears replayQueue and resets the viewport.
           captureSavedView(curSym, nextSym, nextTf);
           if (this.replayQueue !== null && this.rawBars?.length) {
-            if (!st.partial || st.anchorEnd == null) {
-              const curTfMs = Math.max(1000, this.barIntervalMs?.() || tfToMs(curTf));
-              st.anchorEnd = this.rawBars[this.rawBars.length - 1].time + curTfMs;
+            // Keep the canonical anchor across a switch (start and step set it). Only raise it to
+            // the last revealed bar's period end when that is later (a step that bypassed the
+            // wrapper); never move it back. A partial (developing) last bar never raises it.
+            const curTfMs = Math.max(1000, this.barIntervalMs?.() || tfToMs(curTf));
+            const lastEnd = barEndOf(this, this.rawBars[this.rawBars.length - 1], curTfMs);
+            if (!Number.isFinite(st.anchorEnd)) {
+              st.anchorEnd = lastEnd;
+            } else if (!st.partial && Number.isFinite(lastEnd) && lastEnd > st.anchorEnd) {
+              st.anchorEnd = lastEnd;
             }
             // Keep the finer-grained source bars when hopping back and forth (e.g. 1m -> 15m -> 5m).
             const nextCurMs = Math.max(1000, this.barIntervalMs?.() || tfToMs(curTf));
@@ -446,7 +533,7 @@
           if (this.generation !== gen) return null;
           if (Array.isArray(f2)) future = f2;
         }
-        const merged = mergeBarsSorted(past, future);
+        const merged = joinConnectedWindow(seriesKeyOf(market), past, future);
         const tailTime = merged.length ? merged[merged.length - 1].time : 0;
         this.replayForwardExhausted = merged.length === 0 ? true : tailTime >= Date.now() - Math.max(tfMs * 4, 24e4);
         return merged;
@@ -484,7 +571,13 @@
           }
         }
         st.partial = true;
-        st.sourceBars = mergeBarsSorted(st.sourceBars, sub).slice(-1200);
+        // Keep only helper bars that close at or before the anchor (the same rule as
+        // aggregatePartialBar): the range `to: anchorEnd - 1` also returns the helper bar that
+        // straddles the anchor, and a later cut would read its hidden part as revealed data.
+        const revealedSub = Array.isArray(sub)
+          ? sub.filter((b) => b && Number.isFinite(b.time) && b.time + helperMs <= cutResult.anchorEnd + 1)
+          : [];
+        st.sourceBars = mergeBarsSorted(st.sourceBars, revealedSub).slice(-1200);
         st.sourceTfMs = Math.min(st.sourceTfMs || helperMs, helperMs);
         st.sourceSymbol = String(ctrl.config.market.symbol || '');
         ctrl.events?.emit?.('replay:step', { cursorTime: partial.time, remaining: ctrl.replayQueue.length, partial: true });
@@ -503,7 +596,7 @@
           const out = await origReplayStart(opts);
           const last = this.rawBars?.at(-1);
           if (last && Number.isFinite(last.time)) {
-            st.anchorEnd = last.time + tfMs;
+            st.anchorEnd = barEndOf(this, last, tfMs);
             st.partial = false;
             snapshotSource();
           }
@@ -535,7 +628,8 @@
           anchorEnd,
           tfMs,
           st.sourceSymbol === String(this.config?.market?.symbol || '') ? st.sourceBars : null,
-          st.sourceTfMs
+          st.sourceTfMs,
+          (bar) => barEndOf(this, bar, tfMs)
         );
         if (!cutRes || !cutRes.visible.length || !cutRes.queue.length) {
           clearCarry();
@@ -571,7 +665,7 @@
         if (last && Number.isFinite(last.time)) {
           const tfMs = Math.max(1000, this.barIntervalMs?.() || tfToMs(this.config?.market?.timeframe));
           // Once the user steps, the developing candle completes and anchorEnd advances cleanly.
-          st.anchorEnd = last.time + tfMs;
+          st.anchorEnd = barEndOf(this, last, tfMs);
           st.partial = false;
           if (st.sourceSymbol === String(this.config?.market?.symbol || '') && tfMs <= st.sourceTfMs) {
             st.sourceBars = this.rawBars.slice(-900);
@@ -749,13 +843,29 @@
         const wasPartial = st.partial;
         const depth = this.replayDepth;
         const targetBars = depth ? (depth.bars ?? 500) : (this.config?.market?.bars ?? 500);
-        const needTail = reason !== 'finished' &&
-          this.replayForwardExhausted === false &&
-          (typeof this.feed?.inner?.loadRange === 'function' || typeof this.feed?.loadRange === 'function');
+        const hasTailLoader = typeof this.feed?.inner?.loadRange === 'function' || typeof this.feed?.loadRange === 'function';
+        const needTail = reason !== 'finished' && hasTailLoader && (
+          this.replayForwardExhausted === false ||
+          (exitReloadsShortTape(this) && !tapeAtLiveEdge(this, Math.max(
+            Array.isArray(queue) && queue.length > 0 ? queue[queue.length - 1].time : -Infinity,
+            Number.isFinite(savedForming?.time) ? savedForming.time : -Infinity,
+            savedRaw.length > 0 ? savedRaw[savedRaw.length - 1].time : -Infinity,
+          )))
+        );
 
         this.clearReplayTimer?.();
         this.replayForming = null;
         this.dropTickFetches?.();
+        // Close the forward retry state of vela-patches/replay.mjs like the Vela endReplay does, so a
+        // pending retry never fires and the next Replay never inherits a stale end ('live-edge',
+        // 'hole' or 'error').
+        if (this._ncFwdTimer != null) clearTimeout(this._ncFwdTimer);
+        this._ncFwdTimer = null;
+        this._ncFwdTries = 0;
+        this._ncFwdEnd = null;
+        this._ncFwdHole = null;
+        this._ncFwdStalled = false;
+        this._ncFwdResume = false;
         this.replayQueue = null;
         this.replayDepth = null;
         this.replayForwardExhausted = true;

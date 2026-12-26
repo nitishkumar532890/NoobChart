@@ -19,6 +19,11 @@ import {
   nyTradingDayIndex,
   nyTradingWeekIndex,
   nyTradingMonthIndex,
+  classifyBarGap,
+  connectedSuffix,
+  connectedPrefix,
+  fxcmBucketTime,
+  fxcmPeriodEnd,
 } from './fxcm/canonical-bars.mjs';
 import {join,dirname} from 'node:path';
 import {homedir} from 'node:os';
@@ -272,7 +277,14 @@ export function createFeed(enabled=false) {
       }
     })().catch(()=>{});
   }
-  return {query,status:()=>({backends:backends(),telemetry,...(tickStream?{stream:tickStream.status()}:{})}),close(){tickStream?.close();tickMeta=null;key='';pending.clear();lastQuotes.clear();lastGoodLive.clear();fgQueue.length=0;bgQueue.length=0;history.close();charts.close()}};
+  // Loopback gap diagnostic (/fxcm-diag, design section 9). `rawPage` is the HTTPS bars read
+  // before calendar repair and the history-reader cut, always on the background bar queue.
+  // `quoteBid` is the latest held bid. Neither exposes the credential, the endpoint or a URL.
+  const rawPage=(p,timeout=9500)=>p?.op==='bars'&&hasFeed()
+    ?page({op:'bars',symbol:p.symbol,tf:p.tf,to:p.to,prefetch:true},timeout)
+    :Promise.resolve({phase:p?.op!=='bars'?'invalid':enabled?'unpaired':'offline'});
+  const quoteBid=sym=>{const bid=lastQuotes.get(sym)?.bid;return Number.isFinite(bid)&&bid>0?bid:null};
+  return {query,ready:()=>hasFeed(),rawPage,quoteBid,status:()=>({backends:backends(),telemetry,...(tickStream?{stream:tickStream.status()}:{})}),close(){tickStream?.close();tickMeta=null;key='';pending.clear();lastQuotes.clear();lastGoodLive.clear();fgQueue.length=0;bgQueue.length=0;history.close();charts.close()}};
 }
 
 // Per-engine cache shared by app windows. No session keys or quotes on disk.
@@ -344,7 +356,9 @@ export function recentCharts(page,now=Date.now,altare=false,quotePrice=null,read
     const remoteArgs={op:'bars',symbol:p.symbol,tf:p.tf,to,want:limit,compact:anchor!=='from'&&limit<=120,...(p.warm?{warm:true}:{})};
     const firstMonth=altare&&p.tf==='M'&&!to&&!from&&anchor==='to'&&limit<=300;
     const job=loadHistory(page,remoteArgs,{from,limit,anchor,now,firstMonth,quotePrice,readForward}).then(data=>{
-      if(closed)return data;
+      // A pending answer (the server could not verify a range this time) is never cached, so the
+      // next request asks again; in particular it is never remembered as no data.
+      if(closed||data?.pending)return data;
       if(data.phase==='ready'){
         if(data.bars?.length){
           const liveTicks=(fresh.get(p.symbol)||0)>=now()-60000;
@@ -371,6 +385,12 @@ async function loadForwardHistory(page,args,from,limit,deadline,nowFn,readForwar
   // Serve Replay forward windows straight from RAM/disk historyRanges in <2ms!
   if(typeof readForward==='function'){
     const cached=await readForward(args.symbol,args.tf,from,endBound,limit).catch(()=>[]);
+    // readForward starts inside a stored page that covers `from`, so cached[0] is the first bar
+    // at or after it. Stored pages never span a hole; the cut is a guard for the joins between them.
+    const cut=cached.length?connectedPrefix(cached,{from,tf:args.tf,symbol:args.symbol}):null;
+    if(cut&&cut.gapAfter!=null&&cut.rows.length<limit){
+      return {phase:'ready',bars:cut.rows,noData:cut.rows.length===0,gapAfter:cut.gapAfter};
+    }
     if(cached.length>=limit){
       return {phase:'ready',bars:cached.slice(0,limit),noData:false};
     }
@@ -381,26 +401,98 @@ async function loadForwardHistory(page,args,from,limit,deadline,nowFn,readForwar
   const span=step*Math.min(2400,Math.max(299,limit+300));
   let probeTo=Math.min(endBound,from+span),stride=span;
   let firstMeta,rows=[],rewind=false;
-  for(let attempt=0;attempt<10&&Date.now()+700<deadline;attempt++){
-    const res=await page({...args,to:probeTo},Math.min(deadline-Date.now(),7000));
+  // Trading holes (design section 8). Every probe is a to-anchored read (the newest bars at or
+  // before probeTo), so a page that reaches back to `from` holds every stored bar in
+  // [from, probeTo]. Two facts follow from such pages:
+  //   - lo: no bar exists in [from, lo] (pages that held nothing at or after `from`);
+  //   - after a page that does not have to rewind, rows[0] is the first bar at or after `from`.
+  // connectedPrefix runs only then, so a page that starts late after a closure is never mistaken
+  // for a hole. When the empty range [from, lo] already spans a hole, the prefix is empty, and
+  // the probe searches for where data resumes (gapAfter) instead of walking back page by page.
+  // Pending server answers (range not verified) prove nothing and are passed through.
+  let lo=from-1,hi=Infinity,holeKnown=false,pending=false;
+  const tf=args.tf,symbol=args.symbol;
+  const meta=()=>{
+    const m={...(firstMeta||{phase:'ready'})};
+    delete m.gapBefore;delete m.gapFrom;delete m.gapAfter;delete m.pending;
+    return m;
+  };
+  const withPending=out=>pending?{...out,noData:false,pending:true}:out;
+  const holeAnswer=(prefix,gapAfter)=>{
+    if(prefix.length>=limit)return withPending({...meta(),bars:prefix.slice(0,limit),noData:false});
+    const out={phase:'ready',bars:prefix.slice(0,limit),noData:prefix.length===0,gapAfter};
+    return pending?{...out,noData:false,pending:true}:out;
+  };
+  const maxAttempts=()=>holeKnown?24:10;
+  // True when no FXCM bucket starts in [from, first): a bar at or after `from` cannot precede it.
+  const fromBucket=fxcmBucketTime(from,tf);
+  const startsAtFirstBar=first=>first<=from||(fromBucket<from&&fxcmPeriodEnd(from,tf)>=first);
+  for(let attempt=0;attempt<maxAttempts()&&Date.now()+700<deadline;attempt++){
+    const res=await page({...args,to:probeTo,dir:'forward'},Math.min(deadline-Date.now(),7000));
     if(res?.phase&&res.phase!=='ready')return res;
     firstMeta??=res;
+    const sure=!res?.pending;
+    if(!sure)pending=true;
     const pageRows=sanitizeAndSortBars(res?.bars||[],args.tf,args.symbol).filter(b=>b.time<=probeTo);
     rows=sanitizeAndSortBars(pageRows.concat(rows),args.tf,args.symbol).filter(b=>b.time>=from&&b.time<=endBound);
+    // The fixed server cuts a page at the newest hole and names the older era's newest bar
+    // (gapFrom). When that bar is at or after `from` and not held yet, bars exist up to gapFrom
+    // that this page did not carry, so neither it, an empty answer nor a gap in the rows held so
+    // far proves a hole before gapFrom: fetch the older era with a cursor at gapFrom first.
+    const gapFromAt=res?.gapFrom==null?NaN:Number(res.gapFrom);
+    if(Number.isFinite(gapFromAt)&&gapFromAt>=from&&gapFromAt<probeTo&&!rows.some(b=>b.time===gapFromAt)){
+      probeTo=gapFromAt;
+      rewind=true;
+      continue;
+    }
+    if(sure&&!rows.length){
+      // Nothing at or after `from` up to probeTo.
+      if(probeTo>lo)lo=probeTo;
+      if(!holeKnown&&classifyBarGap(from-1,lo+1,tf,symbol)==='hole')holeKnown=true;
+    }else if(sure&&probeTo>lo&&probeTo<rows[0].time&&!pageRows.some(b=>b.time>=from)){
+      // A rewind page with nothing in [from, probeTo]: no bar exists in [from, probeTo] either,
+      // so the leading edge rows[0] is proven and is never rewound to again.
+      lo=probeTo;
+    }
+    if(holeKnown&&rows.length){
+      // The first bar at or after `from` lies after lo, across a hole; rows[0] is the earliest
+      // one seen so far. A page that holds bars on both sides of `from` shows the exact one;
+      // otherwise bisect (lo, rows[0].time] until a page does.
+      const after=pageRows.length&&pageRows.at(-1).time>=from;
+      if(sure&&after&&pageRows[0].time<from){
+        const cut=connectedPrefix(rows,{from,tf,symbol});
+        return holeAnswer(cut.rows,cut.gapAfter??rows[0].time);
+      }
+      if(sure&&!after&&probeTo>lo)lo=probeTo;
+      hi=rows[0].time;
+      const mid=lo+Math.floor((hi-lo)/2);
+      if(mid<=lo||mid>=hi)return holeAnswer([],hi);
+      probeTo=mid;
+      continue;
+    }
     // A full page after a long closure may start too late. Walk its leading
     // edge back until we have the first available bars on or after the cursor.
-    if(pageRows.length&&pageRows[0].time>from+step&&rows.length){
+    // A page that starts after `from` proves "no bar in [from, pageRows[0].time)" only when no
+    // FXCM bucket starts in that range (`from` inside a bucket whose end is at or after the page
+    // start). A page starting exactly one bar after a bucket-aligned `from` may just be cut by its
+    // row count, so it is walked back too (lo stops the walk once a page proves the range empty).
+    if(pageRows.length&&(pageRows[0].time>from+step||!startsAtFirstBar(pageRows[0].time))&&pageRows[0].time>lo+1&&rows.length){
       probeTo=pageRows[0].time-1;
       rewind=true;
       continue;
     }
+    if(sure&&rows.length){
+      // rows[0] is the first bar at or after `from`: cut at the first hole.
+      const cut=connectedPrefix(rows,{from,tf,symbol});
+      if(cut.gapAfter!=null)return holeAnswer(cut.rows,cut.gapAfter);
+    }
     if(rows.length>=limit||probeTo===endBound||(rewind&&rows.length>=Math.min(limit,300))){
-      return {...(firstMeta||{phase:'ready'}),bars:rows.slice(0,limit),noData:!rows.length};
+      return withPending({...meta(),bars:rows.slice(0,limit),noData:!rows.length});
     }
     if(rewind&&rows.length){
       const need=limit-rows.length;
       const nextTo=Math.min(endBound,rows.at(-1).time+Math.max(span,step*(need+120)));
-      if(nextTo<=probeTo)return {...(firstMeta||{phase:'ready'}),bars:rows.slice(0,limit),noData:false};
+      if(nextTo<=probeTo)return withPending({...meta(),bars:rows.slice(0,limit),noData:false});
       probeTo=nextTo;
       rewind=false;
       continue;
@@ -408,13 +500,16 @@ async function loadForwardHistory(page,args,from,limit,deadline,nowFn,readForwar
     if(rows.length){
       const need=limit-rows.length;
       const nextTo=Math.min(endBound,rows.at(-1).time+Math.max(span,step*(need+120)));
-      if(nextTo<=probeTo)return {...(firstMeta||{phase:'ready'}),bars:rows.slice(0,limit),noData:false};
+      if(nextTo<=probeTo)return withPending({...meta(),bars:rows.slice(0,limit),noData:false});
       probeTo=nextTo;
       continue;
     }
     stride*=3;
     probeTo=Math.min(endBound,probeTo+stride);
   }
+  // The empty range after `from` spans a hole and some bar after it was seen, but the search for
+  // the exact resume point ran out of time: that bar is the latest point where data resumes.
+  if(holeKnown&&Number.isFinite(hi))return holeAnswer([],hi);
   // A timeout is retryable. Never publish a partial page separated by a hole.
   return {phase:'timeout',bars:[],noData:false};
 }
@@ -487,20 +582,31 @@ export async function loadHistory(page,args,{from=0,limit=300,anchor='to',now=Da
       bars=sanitizeAndSortBars(rawFirst,args.tf,args.symbol);
     }
   }
+  // Trading holes (design section 8). The series stops at the first hole met walking back:
+  // `hole` holds {gapBefore, gapFrom} for the result and ends the paging. The first page is
+  // cut by history-reader, which marks a cut with the gap fields; older pages are checked at
+  // the join below. Connected pages are untouched.
+  let hole=null;
+  const stopAt=(gapBefore,gapFrom)=>{
+    if(!hole&&Number.isFinite(gapBefore)&&Number.isFinite(gapFrom))hole={gapBefore,gapFrom};
+  };
+  const gapNum=v=>v==null?NaN:Number(v);
+  if(first?.phase==='ready')stopAt(gapNum(first.gapBefore),gapNum(first.gapFrom));
+  const gapOut=()=>hole?{gapBefore:hole.gapBefore,gapFrom:hole.gapFrom}:{};
   // Return almost-full live pages immediately. The progressive loader
   // continues counting back from the first timestamp after first paint.
   if(!args.to&&!from&&anchor==='to'&&target===300&&args.want===300&&bars.length>=(firstMonth?240:280))
-    return {...first,bars:bars.slice(-target),noData:false,moreHistory:bars.length<target};
+    return {...first,bars:bars.slice(-target),noData:false,moreHistory:!hole&&bars.length<target,...gapOut()};
   const rawEarliest=rawFirst.reduce((min,b)=>b&&Number.isFinite(b.time)&&b.time<min?b.time:min,Infinity);
   const safeEarliest=Number.isFinite(rawEarliest)?rawEarliest:0;
   const maxExtra=Math.min(6,Math.max(3,Math.ceil(target/250)+1));
   if(bars.length>=target&&rawFirst.length>=300){
     const filtered=from>0?bars.filter(b=>b.time>=from):bars;
-    return {...first,bars:filtered.slice(-target),noData:filtered.length===0};
+    return {...first,bars:filtered.slice(-target),noData:filtered.length===0,...gapOut()};
   }
   let cursor=bars.length?bars[0].time-1:(safeEarliest?safeEarliest-1:0);
   // Only page backward when either we got fewer than target (e.g. weekend stub or countBack > 300).
-  const shouldPage=Boolean(cursor>0&&(rawFirst.length>0||bars.length>0)&&(bars.length<target||rawFirst.length<300));
+  const shouldPage=Boolean(!hole&&cursor>0&&(rawFirst.length>0||bars.length>0)&&(bars.length<target||rawFirst.length<300));
   if(shouldPage){
     for(let i=0;i<maxExtra&&bars.length<target;i++){
       if(args.tf==='M'&&bars[0]?.time<=Date.UTC(2000,1,1))break;
@@ -524,11 +630,34 @@ export async function loadHistory(page,args,{from=0,limit=300,anchor='to',now=Da
       if(prefetchPromise){
         const p2=await prefetchPromise;
         const p2Rows=sanitizeAndSortBars(Array.isArray(p2?.bars)?p2.bars:[],args.tf,args.symbol).filter(row=>row.time<=cursor);
-        // Only merge p2 immediately when it overlaps or touches `rows[0]` (never leave a hole).
+        // Only merge p2 immediately when it overlaps or touches `rows[0]` (never leave a hole)
+        // and connects to it (never join across a trading hole).
         // Non-overlapping p2 bars stay cached in historyRanges for the next iteration.
-        if(p2Rows.length&&(!rows.length||p2Rows.at(-1).time>=rows[0].time-step)){
+        if(p2Rows.length&&(!rows.length||(p2Rows.at(-1).time>=rows[0].time-step&&classifyBarGap(p2Rows.at(-1).time,rows[0].time,args.tf,args.symbol)!=='hole'))){
           rows=sanitizeAndSortBars(p2Rows.concat(rows),args.tf,args.symbol);
         }
+      }
+      // The page answers the cursor with a hole (engine marker or fixed server): stop here.
+      const olderGap=older?.phase==='ready'?{gapBefore:gapNum(older.gapBefore),gapFrom:gapNum(older.gapFrom)}:null;
+      if(older?.noData&&!rows.length&&olderGap&&Number.isFinite(olderGap.gapBefore)){
+        stopAt(olderGap.gapBefore,olderGap.gapFrom);
+        break;
+      }
+      if(rows.length){
+        // Join an older page only when its newest bar connects to the oldest bar already held.
+        if(bars.length&&classifyBarGap(rows.at(-1).time,bars[0].time,args.tf,args.symbol)==='hole'){
+          stopAt(bars[0].time,rows.at(-1).time);
+          break;
+        }
+        // A page that still holds an internal hole keeps only its newest era. A page that
+        // history-reader cut at a hole carries the gap fields. Either way the join below is
+        // the last one.
+        const cut=connectedSuffix(rows,{tf:args.tf,symbol:args.symbol});
+        if(cut.gap){
+          rows=cut.rows;
+          stopAt(cut.gap.gapBefore,cut.gap.gapFrom);
+        }
+        if(olderGap)stopAt(olderGap.gapBefore,olderGap.gapFrom);
       }
       if(!rows.length){
         // Step past weekend stubs OR stripped corrupted bars (e.g. USOIL 5m 12-19T22:00 45.98).
@@ -543,6 +672,7 @@ export async function loadHistory(page,args,{from=0,limit=300,anchor='to',now=Da
       const med=rows.length>=5?medianClose(rows):refBid;
       const cleanCombined=med>0?combined.filter(b=>!(bars.length<=2&&bars.includes(b)&&isFlatBar(b)&&Math.abs(b.close-med)/med>0.20)):combined;
       bars=sanitizeAndSortBars(cleanCombined,args.tf,args.symbol);
+      if(hole)break;
       const nextCursor=rows[0].time-1;
       if(nextCursor>=cursor)break;
       cursor=nextCursor;
@@ -553,6 +683,7 @@ export async function loadHistory(page,args,{from=0,limit=300,anchor='to',now=Da
   return {
     ...(first||{}),
     bars:out,
-    noData:rawFirst.length===0&&out.length===0,
+    noData:(rawFirst.length===0||Boolean(hole))&&out.length===0,
+    ...gapOut(),
   };
 }

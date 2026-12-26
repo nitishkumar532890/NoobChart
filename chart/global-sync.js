@@ -33,6 +33,34 @@ export function isMainWindow() {
 const isDesktop = Boolean(globalThis.__ncSyncGuardInstalled);
 const MASTER_KEY = 'nc_w2_global_drawings_v1';
 const ENABLE_ALL_SYNC_MIGRATION = 'nc_w2_enable_all_sync_v1';
+// One-time repair of installs whose master key a boot or restore event turned off (P0 1.14).
+// The marker records that the repair ran; the user record holds the last explicit user choice.
+const REPAIR_MARKER_KEY = 'nc_w2_global_sync_repair_v1';
+const USER_RECORD_KEY = 'nc_w2_global_sync_user_v1';
+let repairChecked = false;
+
+function writeRepairMarker(changed) {
+  try {
+    window.localStorage.setItem(REPAIR_MARKER_KEY, JSON.stringify({ at: Date.now(), changed: Boolean(changed) }));
+  } catch {}
+  repairChecked = true;
+}
+
+// Turns Global Sync back on once when the master key is '0' and no user ever chose it.
+// Runs at most once per install (marker) and once per module instance (repairChecked).
+function repairGlobalSyncOnce() {
+  if (repairChecked) return;
+  try {
+    if (window.localStorage.getItem(REPAIR_MARKER_KEY) !== null) { repairChecked = true; return; }
+    let changed = false;
+    if (window.localStorage.getItem(MASTER_KEY) === '0' && window.localStorage.getItem(USER_RECORD_KEY) === null) {
+      window.localStorage.setItem(MASTER_KEY, '1');
+      changed = true;
+    }
+    writeRepairMarker(changed);
+  } catch {}
+}
+
 function defaultGlobalSyncForBoot() {
   if (isDesktop) {
     try {
@@ -40,8 +68,11 @@ function defaultGlobalSyncForBoot() {
         window.localStorage.setItem(ENABLE_ALL_SYNC_MIGRATION, '1');
         window.localStorage.setItem(MASTER_KEY, '1');
         window.localStorage.setItem('noobchart_drawings_sync_off_v1', '0');
+        // A fresh install starts on, so the repair has nothing left to do.
+        if (window.localStorage.getItem(REPAIR_MARKER_KEY) === null) writeRepairMarker(false);
         return true;
       }
+      repairGlobalSyncOnce();
       return window.localStorage.getItem(MASTER_KEY) !== '0';
     } catch { return true; }
   }
@@ -144,11 +175,16 @@ export function isGlobalSyncEnabled() {
   return Boolean(getActiveTab()?.globalSync);
 }
 
-export function setGlobalSyncEnabled(enabled, local = true) {
+// `source` is 'user' only for an explicit Global Sync toggle; only that records the user choice.
+// The `storage` mirror from another window (local = false) never writes the record.
+export function setGlobalSyncEnabled(enabled, local = true, source = 'api') {
   const st = getTabsState();
   const nextVal = Boolean(enabled);
   if (isDesktop && local) {
     try { window.localStorage.setItem(MASTER_KEY, nextVal ? '1' : '0'); } catch {}
+    if (source === 'user') {
+      try { window.localStorage.setItem(USER_RECORD_KEY, nextVal ? '1' : '0'); } catch {}
+    }
   }
   const nextTabs = st.tabs.map((t) => (isDesktop || t.id === st.activeTabId ? { ...t, globalSync: nextVal } : t));
   saveTabsState({ ...st, tabs: nextTabs }, true);
@@ -156,6 +192,21 @@ export function setGlobalSyncEnabled(enabled, local = true) {
     window.dispatchEvent(new CustomEvent('noobchart:global-sync-changed', { detail: { active: nextVal, tabId: st.activeTabId } }));
   } catch {}
   return nextVal;
+}
+
+// Stores the user's layout drawings sync choice ('on' | 'off') in the active tab entry.
+// Returns the stored choice, or null for an invalid value.
+export function setActiveTabDrawingsSync(choice) {
+  if (choice !== 'on' && choice !== 'off') return null;
+  const st = getTabsState();
+  let changed = false;
+  const nextTabs = st.tabs.map((t) => {
+    if (t.id !== st.activeTabId || t.drawingsSync === choice) return t;
+    changed = true;
+    return { ...t, drawingsSync: choice };
+  });
+  if (changed) saveTabsState({ ...st, tabs: nextTabs }, true);
+  return choice;
 }
 
 export function updateActiveTabMeta({ symbol, timeframe } = {}) {

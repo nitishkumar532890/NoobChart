@@ -1,7 +1,7 @@
 import {readFile,writeFile,rename} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {join} from 'node:path';
-import {canonicalizeBars} from './canonical-bars.mjs';
+import {canonicalizeBars,connectedSuffix} from './canonical-bars.mjs';
 
 // 24 bounded slots per history type, validated on read. A collision only evicts an old chart.
 // Never persist forming prices, tick sequences or session credentials here.
@@ -27,7 +27,13 @@ export function historyStore(dir){
           last=b.time;
         }
         const cleanRows=canonicalizeBars(d.rows,tf,symbol,{stripStaleFlatTail:false});
-        return cleanRows.length ? { ...d, rows: cleanRows } : undefined;
+        if(!cleanRows.length)return;
+        // Snapshots written by v.1.1.1.67 and earlier can join two eras across a trading hole
+        // (e.g. XAUUSD|120|back 2009-09-09 → 2026-03-16). Serve only the newest connected era,
+        // and lower `end` to its last bar when it does not connect to end + 1. The next save
+        // overwrites the file, so no prefix bump is needed.
+        const cut=connectedSuffix(cleanRows,{end:d.end,tf,symbol});
+        return { ...d, rows: cut.rows, end: cut.end };
       }catch{}
     },
     save(k,d){
